@@ -2,7 +2,9 @@
 
 ## 1. 本地 CPU
 
-在项目根目录运行以下命令。此路径使用标准库和临时模拟文件。
+在 VS Code 打开项目根目录，安装工作区推荐的 Microsoft Python 扩展。在命令面板运行 **Python: Select Interpreter**，选择 Python 3.11 或 3.12。再用 **Tasks: Run Task** 选择 **STA324 · 运行单元测试** 或 **STA324 · 运行 TOY 演示**。两项任务使用当前选定的 Python 解释器，适用于 Windows 和 Linux。
+
+也可以在项目根目录的终端运行以下命令。此路径使用标准库和临时模拟文件，演示输出标记为 `TOY / NOT OFFICIAL`。
 
 ```powershell
 python --version

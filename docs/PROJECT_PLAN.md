@@ -1,44 +1,46 @@
-# Project management blueprint
+# 项目计划
 
-## Goals / no-goals
+在课方指定的 `Qwen3-0.6B-Base` 上建立可复现的基准，使用已核验的课程 100K 子集进行 SFT，再用同一评测口径比较结果。[课程规则](COMPLIANCE.md) · [数据与制品管理](DATASETS.md)
 
-Goal: rigorous and reproducible Base → SFT baseline → targeted improvements → official submission. Not goal: maximize methods or train every technique before a baseline.
+## 四人分工
 
-## Milestones
+| 角色 | 负责的产出 |
+| --- | --- |
+| 数据 | 核验课程资产与来源，维护清洗、去重和数据版本清单 |
+| 评测 | 维护验证输入、答案匹配和分类指标，记录 E000 及后续对比 |
+| 训练 | 排定已获准的 GPU 时段，维护 LoRA/SFT 配置和可重载制品 |
+| 集成 | 维护看板、CI 和 PR，核对课程发布要求及提交凭证 |
 
-| Milestone | Owner (assign in Issue) | Exit criterion |
-|---|---|---|
-| M0 Asset audit | Data | 100K ZIP identity, archive integrity, source metadata, validation row count, allowed template, model weights verified |
-| M1 Reproducible baseline | Evaluation | Base direct-generation eval code + parser + total & perturbation-specific metrics + seed/decoding config |
-| M2 First SFT | Training | traceable cleaned QA data + deterministic run config + checkpoint + comparable M1 evaluation |
-| M3 Error-driven iteration | Team | ablations on clean dev set, costs and failure cases recorded; no test contamination |
-| M4 Final | Integration | formal platform accepted weights + validation screenshot/receipt + reproducible final commit |
+每项 Issue 由一名组员负责，另有一名组员审查。角色由组员认领后填入 GitHub 账号。每人同时推进一至两项工作。
 
-## Suggested four-person roles
+## 里程碑与验收
 
-- Data owner: audit 100K source, transform to legal QA, filter and dedup, quality audit.
-- Training owner: LoRA/SFT, GPU scheduling, checkpoints, logs.
-- Evaluation owner: baseline, final answer parser, question groups, reproducible comparisons.
-- Integration owner: GitHub issues/PRs, documentation, runbooks, submission and communication.
+| 里程碑 | 验收标准 |
+| --- | --- |
+| M0 资产审计 | 模型、模板和 1,000 条验证集通过身份与格式核验。课程 100K 的来源、完整性与条数单独核验 |
+| M1 E000 基准 | 8 条生成检查通过。全量评测保存配置、哈希、总体及分类指标与实际运行环境 |
+| M2 第一版 SFT | 使用已核验的课程 100K 生成可追溯训练数据。短程训练产出可重载制品，再用 E000 配置复评 |
+| M3 误差驱动迭代 | 记录每次实验的改动、成本和失败原因，比较同一评测口径的结果 |
+| M4 课程提交 | 集成负责人核对平台接受的权重格式、结果凭证和可复现代码版本 |
 
-Roles can overlap; each Issue has exactly one accountable owner, clear acceptance criteria and reviewer.
+M1 依赖 M0 中模型、模板与验证集的核验和运行授权。课程 100K 的来源核验是 M2 的前置条件。[E000 协议](E000_BASE_BENCHMARK.md)
 
-## Board
+## 分支和看板
 
-`Backlog → Ready → In progress → Review → Done` plus a `Blocked` status (or `blocked` label). 1–2 active issues per person. Labels `area:data`, `area:eval`, `area:training`, `area:infra`, `priority:P0/P1/P2`, `blocked`.
+- `main` 放通过审查的代码。每项任务开 `codex/<issue-id>` 分支，例如 `codex/eval-02`。PR 关联 Issue，贴出实际检查命令和结果，由一名非作者审查后合并。
+- 看板列为 `Backlog`、`Ready`、`In progress`、`Review`、`Done`、`Blocked`。依赖和权限满足后进入 `Ready`。产出和验证证据齐全后进入 `Review`，审查通过并达成验收标准后进入 `Done`。阻塞卡片记录依赖与恢复条件。
+- 使用 `area:infra`、`area:eval`、`area:data`、`area:training` 标注领域，使用 `priority:P0`、`priority:P1`、`priority:P2` 标注优先级。`blocked` 用于同步阻塞状态。
 
-## First sprint
+| 首批 Issue | 负责人 · 审查 | 建议初始列 |
+| --- | --- | --- |
+| `INFRA-01` 校园连接与资产审计 | 数据 · 集成 | Ready，先整理本地审计证据 |
+| `EVAL-01` 验证、解析与评分基础 | 评测 · 数据 | Review，离线代码和合成测试待组员审查 |
+| `EVAL-02` 复现 E000 | 评测 · 训练 | Blocked，等待评测资产核验和 GPU 授权 |
+| `DATA-01` 训练来源与清洗清单 | 数据 · 评测 | Blocked，等待课程原包或校方校验值 |
+| `TRAIN-01` 短程 SFT | 训练 · 集成 | Backlog，等待 `DATA-01` 和 `EVAL-02` |
 
-See the [first five Issue drafts](FIRST_ISSUES.md) for owners, reviewers, dependencies and acceptance criteria. Keep `SUBMIT-01` in the post-sprint backlog for the course account and authorized weight-format verification.
+逐项验收细则见 [首批 Issue](FIRST_ISSUES.md)。GitHub 启用方式见 [协作设置](GITHUB_SETUP.md)。
 
-## Experiment policy
+## 实验记录
 
-- ID `E000` for the [repository-local Base benchmark](E000_BASE_BENCHMARK.md), then `E001+` sequentially.
-- Document commit hash, dataset version/hash, config, resources, eval protocol, metrics, output and checkpoint locations, result status (`planned / running / complete / failed`).
-- Never write validation questions or answers to Git; aggregate metrics only.
-- Before every GPU run, create a small Issue comment with purpose, timing, GPU memory estimate, expected artifacts, and rollback strategy.
-- Backup valid checkpoints outside ephemeral Colab sessions using permitted storage; never upload to Git.
-
-## Daily 10-minute team sync
-
-Each teammate reports: yesterday's evidence, today's one deliverable, blockers. Close PR only after tests and peer review. Every two days review leaderboard changes cautiously; don't blindly optimize against public validation.
+Base 评测使用 `E000`，后续依次使用 `E001` 等编号。记录 commit、数据与模型哈希、配置、运行环境、资源消耗、指标和结果状态。GPU 运行前在对应 Issue 记录用途、时段、预计显存、产物和中止方式。完整制品保留在课程授权存储，并在允许的持久位置备份。[实验模板](EXPERIMENT_TEMPLATE.md) · [运行手册](RUNNERS.md)

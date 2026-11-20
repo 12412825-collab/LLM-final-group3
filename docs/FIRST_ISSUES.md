@@ -1,6 +1,8 @@
-# 第一轮 GitHub Issues 草稿
+# 首批 GitHub Issues
 
-责任分配使用角色，由组员认领后填写 GitHub handle。每项由一人负责，一人审查。下列任务可直接用仓库模板新建。
+责任分配使用角色，由组员认领后填写 GitHub 账号。每项由一人负责、一人审查。
+
+[INFRA-01 · #1](https://github.com/12412825-collab/LLM-final-group3/issues/1) · [EVAL-01 · #2](https://github.com/12412825-collab/LLM-final-group3/issues/2) · [EVAL-02 · #3](https://github.com/12412825-collab/LLM-final-group3/issues/3) · [DATA-01 · #4](https://github.com/12412825-collab/LLM-final-group3/issues/4) · [TRAIN-01 · #5](https://github.com/12412825-collab/LLM-final-group3/issues/5)
 
 ## 1. `INFRA-01` 校园连接与课程资产只读审计
 
