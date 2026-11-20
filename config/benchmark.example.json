@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "experiment_id": "E000",
+  "model_name": "Qwen3-0.6B-Base",
+  "expected_validation_rows": 1000,
+  "assets": {
+    "model_dir_env": "STA324_MODEL_DIR",
+    "chat_template_env": "STA324_CHAT_TEMPLATE",
+    "validation_jsonl_env": "STA324_VALIDATION_JSONL"
+  },
+  "decoding": {
+    "do_sample": false,
+    "num_beams": 1,
+    "num_return_sequences": 1,
+    "max_new_tokens": 9012,
+    "seed": 42
+  },
+  "scoring": {
+    "answer_matching": "rational_or_text_exact",
+    "unscored_reference": "None"
+  }
+}

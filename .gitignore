@@ -1,0 +1,54 @@
+# Secrets and host configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+**/secrets/**
+*.local.json
+credentials*.json
+password*.txt
+*.xlsx
+*.xls
+
+# Course datasets (do not check in)
+*.jsonl
+*.parquet
+*.arrow
+*.zip
+*.tar
+*.gz
+/data/
+/data-cache/
+/datasets/
+*.csv
+
+# Model artifacts
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.gguf
+*.onnx
+/checkpoints/
+/outputs/
+/runs/
+/logs/
+/wandb/
+/models/
+/artifacts/
+*.log
+
+# Local runtime
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+.vscode/settings.json
+.vscode/launch.json
+.DS_Store

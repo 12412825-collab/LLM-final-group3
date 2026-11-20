@@ -1,0 +1,8 @@
+{
+  "model_dir_env": "STA324_MODEL_DIR",
+  "train_zip_env": "STA324_TRAIN_ZIP",
+  "validation_jsonl_env": "STA324_VALIDATION_JSONL",
+  "chat_template_env": "STA324_CHAT_TEMPLATE",
+  "max_new_tokens_cap": 9012,
+  "notes": "Reference only. Configure approved host paths as environment variables; benchmark settings live in benchmark.example.json."
+}
