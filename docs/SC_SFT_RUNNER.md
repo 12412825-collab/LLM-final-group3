@@ -9,7 +9,7 @@
 | SC-F-a | 全参数 | 1e-5 |
 | SC-F-b | 全参数 | 2e-5 |
 
-Qwen3 LoRA 在训练前逐层核对实际适配器目标，按 PEFT 的 all-linear 定义保留冻结输出头。全参数候选检查全部张量可训练。共同配置以序列 2048、micro-batch 1、累积 16、3% warmup 后恒定学习率起步。梯度累积按每批实际 assistant 标签数加权。每条采用完整的课程模板渲染，只监督 assistant 正文与结束 token。模板保持单一思考块，跨 prompt 边界的 token、结束符后的空白和 padding 不参加损失。超长行整条排除并计数。候选预算的差额容忍为 1%，同一次四候选比较要求实际监督 token 数和排批完全相同。 [PEFT LoRA 定义](https://huggingface.co/docs/peft/developer_guides/lora)
+Qwen3 LoRA 在训练前逐层核对实际适配器目标，按 PEFT 的 all-linear 定义保留冻结输出头。全参数候选检查全部张量可训练。共同配置以序列 2048、micro-batch 1、累积 16、3% warmup 后恒定学习率起步。梯度累积按每批实际 assistant 标签数加权。每条采用完整的课程模板渲染，只监督 assistant 正文与结束 token。课方模板按其 Answer 生成边界衔接源解答，旧思考模板保留单一思考块。跨 prompt 边界的 token、结束符后的空白和 padding 不参加损失。超长行整条排除并计数。候选预算的差额容忍为 1%，同一次四候选比较要求实际监督 token 数和排批完全相同。 [PEFT LoRA 定义](https://huggingface.co/docs/peft/developer_guides/lora)
 
 ## 离线 CPU 验证
 
@@ -24,6 +24,8 @@ python scripts/sc_train.py smoke --output $env:STA324_SC_SMOKE_DIR
 Smoke 只使用随机初始化的微型 Qwen3、合成 tokenizer 和自写算术行，每个候选两步。它检查模板提示、标签、梯度、权重更新、完整答案与结束 token、LoRA 合并、存盘、独立进程重载，以及四候选的监督预算一致性。结果和权重统标为 TOY / NOT OFFICIAL。合成 dev 指标只用于检查接口。完整导出、adapter、探针与逐次 manifest 均留在私有输出目录。
 
 ## 已授权的正式 profile
+
+校园 D0 固定首轮已实跑并提供独立配置及 VS Code 任务。[D0 队员复跑手册](TEAM_D0.md)
 
 准备好数据产生的 manifest.json、train.jsonl、dev.jsonl，并提供与 manifest 的 approval_sha256、archive_sha256 匹配的课方数据来源核验 JSON。启动器重新计算两份 split SHA-256，核对行数及允许字段，且检查 ID、来源文档、近重复簇和归一化题目是否跨 split。官方验证集没有训练命令参数。
 

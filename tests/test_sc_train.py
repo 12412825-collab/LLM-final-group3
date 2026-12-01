@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -37,6 +38,21 @@ class SFTGateTests(unittest.TestCase):
         dev = {"id": "test-b", "source_doc_id": "doc-b", "cluster_id": "b" * 64,
                "question": "Synthetic question B?", "answer": "2"}
         return train, dev
+
+    def test_internal_dev_preserves_outputs_and_counts_explicit_false_refusal(self):
+        torch, transformers, model, tokenizer = (MagicMock() for _ in range(4))
+        model.generation_config.eos_token_id = [10]
+        tokenizer.convert_tokens_to_ids.return_value = 10
+        rows = [self.rows()[1]]
+        raw = [{"row": 0, "completion": "Insufficient information"}]
+        with patch.object(runner, "generate_batches", return_value=iter(raw)):
+            path = self.root / "dev_predictions.jsonl"
+            score = runner.dev_metrics(torch, transformers, model, tokenizer, "", rows,
+                                       {"dev_max_new_tokens": 16, "micro_batch_size": 1}, path)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), raw[0])
+        self.assertEqual(score["predictions_sha256"], runner.sha(path))
+        self.assertEqual(score["ordered_dev_ids_sha256"], runner.stable_hash([rows[0]["id"]]))
+        self.assertEqual(score["false_refusal_rate"], 1.0)
 
     def test_literal_none_is_text_and_toy_cannot_start_formal_loader(self):
         self.write_splits(*self.rows())

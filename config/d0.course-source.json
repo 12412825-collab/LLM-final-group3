@@ -1,0 +1,17 @@
+{
+  "status": "COURSE_SOURCE_VERIFIED",
+  "archive_sha256": "4a1e4319d70a79611bade69afe51b34d2076794e0390b17c65f03a85b0e8b7f2",
+  "records_member": "nv-community_Nemotron-CC-Math-v1_4plus_first100000.jsonl",
+  "course_reference": "STA324 Blackboard Week 10, NCC_MATH_Training_Data_100000 (verified 2026-12-01)",
+  "records_sha256": "c219d83a83ba1a2247b2129eb98b54e05b6f500a3d7c0262262bcc9fdeeddf4f",
+  "expected_d0_splits": {
+    "train": {
+      "sha256": "647884c7aec8c903375162052c5dafd4920a173565ca949485c3a438ed2c032b",
+      "rows": 3072
+    },
+    "dev": {
+      "sha256": "56bd25107b7882ee78889f5f19ccfd3898ce9a5c662a253247911a13c9360ece",
+      "rows": 48
+    }
+  }
+}

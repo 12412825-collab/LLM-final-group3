@@ -18,8 +18,9 @@ import time
 import unicodedata
 
 from sta324.benchmark_config import MODEL_NAME
-from sta324.evaluation import ValidationRow, score_predictions
-from sta324.generate import generate_batches
+from sta324.evaluation import ValidationRow
+from sta324.generate import _write_predictions, generate_batches
+from sta324.sc_score import diagnose
 from sta324.sft import SPECIAL
 
 
@@ -244,9 +245,15 @@ def encode_row(row, tokenizer, template):
     answer = row["answer"].strip()
     rationale = row.get("rationale", "").strip()
     boxed = answer if answer.startswith(r"\boxed{") and answer.endswith("}") else r"\boxed{" + answer + "}"
-    report = f"<think>\n{rationale}\n</think>\n\n{boxed}" if rationale else f"<think>\n</think>\n\n{boxed}"
     user_turn = tokenizer.apply_chat_template(messages, chat_template=template, tokenize=False,
                                               add_generation_prompt=False)
+    # The course generation prefix opens Answer directly. Its final answer can
+    # include the supporting equations, as in the template's worked example.
+    opens_answer = prompt.startswith(user_turn) and prompt[len(user_turn):].endswith("Answer:\n")
+    if opens_answer:
+        report = f"{rationale}\n\n{boxed}" if rationale else boxed
+    else:
+        report = f"<think>\n{rationale}\n</think>\n\n{boxed}" if rationale else f"<think>\n</think>\n\n{boxed}"
     full = tokenizer.apply_chat_template(
         [*messages, {"role": "assistant", "content": report}], chat_template=template,
         tokenize=False, add_generation_prompt=False,
@@ -254,7 +261,9 @@ def encode_row(row, tokenizer, template):
     if not prompt.startswith(user_turn) or not full.startswith(prompt) or boxed not in full[len(prompt):]:
         raise ValueError("template must preserve the prompt prefix and source answer")
     assistant_turn = full[len(user_turn):]
-    if assistant_turn.count("<think>") != 1 or assistant_turn.count("</think>") != 1:
+    if opens_answer and not full[len(prompt):].startswith(report):
+        raise ValueError("course answer must begin with the source solution at the generation boundary")
+    if not opens_answer and (assistant_turn.count("<think>") != 1 or assistant_turn.count("</think>") != 1):
         raise ValueError("template must render exactly one assistant thinking block")
     if rationale and rationale not in assistant_turn:
         raise ValueError("template did not preserve the source rationale")
@@ -410,7 +419,7 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
             "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None}
 
 
-def dev_metrics(torch, transformers, model, tokenizer, template, rows, shared):
+def dev_metrics(torch, transformers, model, tokenizer, template, rows, shared, predictions_path):
     # The team generator takes question-only rows and uses the same greedy direct path as E000.
     validation = [ValidationRow(row["question"], row["answer"], "internal-dev") for row in rows]
     stops = set(model.generation_config.eos_token_id if isinstance(model.generation_config.eos_token_id, list)
@@ -426,6 +435,7 @@ def dev_metrics(torch, transformers, model, tokenizer, template, rows, shared):
         pad_token_id=tokenizer.pad_token_id, max_new_tokens=shared["dev_max_new_tokens"],
     )
     finish = Counter()
+    diagnostics = []
     model.eval()
     original_side = tokenizer.padding_side
     tokenizer.padding_side = "left"
@@ -433,12 +443,18 @@ def dev_metrics(torch, transformers, model, tokenizer, template, rows, shared):
     try:
         with torch.inference_mode():
             result = list(generate_batches(validation, template, tokenizer, model, generation,
-                                           shared["micro_batch_size"], finish))
+                                           shared["micro_batch_size"], finish, diagnostics=diagnostics))
     finally:
         tokenizer.padding_side = original_side
-    scored = score_predictions(validation, [item["completion"] for item in result])
+    generation_seconds = time.perf_counter() - start
+    _write_predictions(predictions_path, result)
+    telemetry = predictions_path.with_name(predictions_path.stem + "_generation.jsonl")
+    _write_predictions(telemetry, diagnostics)
+    scored = diagnose(validation, [item["completion"] for item in result])
     return {"protocol": "LOCAL_METRIC / INTERNAL DEV", **scored, "finish_counts": dict(finish),
-            "wall_clock_seconds": time.perf_counter() - start}
+            "wall_clock_seconds": generation_seconds, "predictions_sha256": sha(predictions_path),
+            "generation_sha256": sha(telemetry), "generated_tokens": sum(row["generated_tokens"] for row in diagnostics),
+            "ordered_dev_ids_sha256": stable_hash([row["id"] for row in rows])}
 
 
 def fingerprint(torch, model, ids):
@@ -466,7 +482,18 @@ def reload_export(output):
     logits = fingerprint(torch, model, probe["ids"])
     reference = torch.tensor(probe["logits"])
     torch.testing.assert_close(logits, reference, atol=probe["atol"], rtol=probe["atol"])
-    return {"independent_process": True, "cpu_reload": True, "device": "cpu",
+    generation = {}
+    if "full_prompt_ids" in probe:
+        ids = torch.tensor([probe["full_prompt_ids"]])
+        with torch.inference_mode():
+            result = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), do_sample=False,
+                                    max_new_tokens=16, eos_token_id=probe["stop_ids"],
+                                    pad_token_id=tokenizer.pad_token_id)
+        suffix = result[0, ids.shape[1]:].tolist()
+        generation = {"reload_generated_tokens": len(suffix), "reload_generation_ids_sha256": stable_hash(suffix)}
+        if not suffix:
+            raise RuntimeError("reloaded model produced no generated token")
+    return {**generation, "independent_process": True, "cpu_reload": True, "device": "cpu",
             "compared_logits": logits.numel(), "max_abs_delta": float((logits - reference).abs().max().item())}
 
 
@@ -523,6 +550,8 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
         raise ValueError("tokenizer exposes neither padding nor EOS")
     encoded, retained, data_counts = encode_splits(splits, tokenizer, template, shared)
     profile = toy or args.profile
+    if getattr(args, "base_dev", False) and config["candidates"][candidate]["method"] != "lora":
+        raise ValueError("--base-dev requires a LoRA run")
     steps, expected_tokens = plan_batches(encoded["train"], shared, seed, profile)
     model = transformers.AutoModelForCausalLM.from_pretrained(
         base_dir, local_files_only=True, trust_remote_code=False, use_safetensors=True, dtype=torch.float32,
@@ -547,6 +576,12 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
     probe_ids = list(encoded["dev"][0].prompt_ids[:24])
     before = fingerprint(torch, model, probe_ids)
     out.mkdir(parents=True, exist_ok=False)
+    if getattr(args, "base_dev", False):
+        # A freshly initialized PEFT adapter is a no-op, but disable it explicitly for Base.
+        with model.disable_adapter():
+            baseline = dev_metrics(torch, transformers, model, tokenizer, template, retained["dev"], shared,
+                                   out / "base_dev_predictions.jsonl")
+        write_object(out / "base_dev.json", baseline)
     report = train_model(torch, model, encoded["train"], steps, tokenizer, shared,
                          settings["learning_rate"], device, args.precision)
     if report["assistant_loss_tokens"] != expected_tokens:
@@ -562,7 +597,8 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
     exported = fingerprint(torch, model, probe_ids)
     tolerance = 2e-6 if toy else 2e-4
     torch.testing.assert_close(exported, fitted, atol=tolerance, rtol=tolerance)
-    dev = dev_metrics(torch, transformers, model, tokenizer, template, retained["dev"], shared)
+    dev = dev_metrics(torch, transformers, model, tokenizer, template, retained["dev"], shared,
+                      out / "dev_predictions.jsonl")
     artifact = out / MODEL_NAME
     model.save_pretrained(artifact, safe_serialization=True)
     tokenizer.chat_template = template
@@ -573,10 +609,12 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
         torch.cuda.empty_cache()
     write_object(out / "reload_probe.json", {"ids": probe_ids, "logits": exported.tolist(),
                                             "eos_id": tokenizer.eos_token_id, "atol": tolerance,
+                                            "full_prompt_ids": list(encoded["dev"][0].prompt_ids),
+                                            "stop_ids": sorted({tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")}),
                                             "template_sha256": sha(template_path)})
     child_env = {**os.environ, "PYTHONUTF8": "1"}
     child = subprocess.run([sys.executable, __file__, "reload", "--output", str(out)], check=True,
-                           capture_output=True, encoding="utf-8", errors="replace", env=child_env)
+                           stdout=subprocess.PIPE, encoding="utf-8", errors="replace", env=child_env)
     independent = json_object(child.stdout)
     files = {path.relative_to(out).as_posix(): sha(path) for directory in [artifact, out / "adapter"]
              if directory.exists() for path in sorted(directory.rglob("*")) if path.is_file()}
@@ -587,7 +625,7 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
         except PackageNotFoundError:
             packages[name] = None
     outcome = {"scope": TOY if toy else "LOCAL_METRIC", "status": "PASS", "experiment_id": candidate,
-               "owner": "Sichang", "run_id": out.name, "git": git_identity(), "started_at": started_at,
+               "owner": os.environ.get("STA324_RUN_OWNER", "unspecified").strip() or "unspecified", "run_id": out.name, "git": git_identity(), "started_at": started_at,
                "completed_at": datetime.now().astimezone().isoformat(), "runner_sha256": sha(Path(__file__)),
                "config_sha256": sha(args.config), "seed": seed, "mode": "profile" if profile else "budget",
                "model": model_info, "candidate": settings, "shared": shared,
@@ -653,6 +691,7 @@ def main():
             command.add_argument("--device", required=True, choices=("cpu", "cuda"))
             command.add_argument("--precision", required=True, choices=("fp32", "bf16", "fp16"))
             command.add_argument("--profile", action="store_true")
+            command.add_argument("--base-dev", action="store_true", help="score the untrained LoRA base on identical dev rows")
     commands.add_parser("reload").add_argument("--output", type=Path, required=True)
     commands.add_parser("compare").add_argument("runs", type=Path, nargs=4)
     args = parser.parse_args()

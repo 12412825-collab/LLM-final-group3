@@ -5,7 +5,14 @@
       "label": "STA324 · 运行单元测试",
       "type": "process",
       "command": "${command:python.interpreterPath}",
-      "args": ["-m", "unittest", "discover", "-s", "tests", "-v"],
+      "args": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-v"
+      ],
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -19,7 +26,48 @@
       "label": "STA324 · 运行 TOY 演示",
       "type": "process",
       "command": "${command:python.interpreterPath}",
-      "args": ["scripts/toy_demo.py"],
+      "args": [
+        "scripts/toy_demo.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "STA324 · D0 准备数据",
+      "type": "process",
+      "command": "bash",
+      "args": [
+        "scripts/run_d0.sh",
+        "prepare"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "STA324 · D0 20 步验收",
+      "type": "process",
+      "command": "bash",
+      "args": [
+        "scripts/run_d0.sh",
+        "profile"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "STA324 · D0 完整首轮",
+      "type": "process",
+      "command": "bash",
+      "args": [
+        "scripts/run_d0.sh",
+        "train"
+      ],
       "options": {
         "cwd": "${workspaceFolder}"
       },

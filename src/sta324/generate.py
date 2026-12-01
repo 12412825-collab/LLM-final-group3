@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 
 from .benchmark_config import load_config
 from .evaluation import load_validation
@@ -22,7 +23,7 @@ def _sha256(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def generate_batches(rows, template, tokenizer, model, generation_config, batch_size, finish_counts):
+def generate_batches(rows, template, tokenizer, model, generation_config, batch_size, finish_counts, *, diagnostics=None):
     """Render question-only messages and decode only generated token suffixes."""
     for start in range(0, len(rows), batch_size):
         batch = rows[start:start + batch_size]
@@ -35,17 +36,21 @@ def generate_batches(rows, template, tokenizer, model, generation_config, batch_
         capacity = model.config.max_position_embeddings
         if input_width + generation_config.max_new_tokens > capacity:
             raise GenerationInputError("prompt and generation budget exceed the model context length")
+        batch_start = time.perf_counter()
         generated = model.generate(**encoded, generation_config=generation_config)
         suffixes = generated[:, input_width:].tolist()
+        elapsed = time.perf_counter() - batch_start
         completions = tokenizer.batch_decode(suffixes, skip_special_tokens=True)
         stop_ids = set(generation_config.eos_token_id)
         for index, (_, token_ids, completion) in enumerate(zip(batch, suffixes, completions, strict=True), start=start):
-            if any(token in stop_ids for token in token_ids):
-                finish_counts["stop_token"] += 1
-            elif len(token_ids) == generation_config.max_new_tokens:
-                finish_counts["length"] += 1
-            else:
-                finish_counts["other"] += 1
+            stop = next((i for i, token in enumerate(token_ids) if token in stop_ids), None)
+            finish = "stop_token" if stop is not None else (
+                "length" if len(token_ids) == generation_config.max_new_tokens else "other")
+            finish_counts[finish] += 1
+            if diagnostics is not None:
+                diagnostics.append({"row": index, "finish_reason": finish,
+                                    "generated_tokens": len(token_ids) if stop is None else stop + 1,
+                                    "batch_size": len(batch), "batch_generation_seconds": elapsed})
             yield {"row": index, "completion": completion}
 
 

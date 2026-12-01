@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "status": "COURSE_ASSETS_VERIFIED",
+  "model_id": "Qwen/Qwen3-0.6B-Base",
+  "model_revision": "da87bfb608c14b7cf20ba1ce41287e8de496c0cd",
+  "course_reference": "STA324 course-provided Qwen3-0.6B-Base and chat template, verified on Group 3 campus GPU 2026-12-01",
+  "template_sha256": "8673dc788378c69c2a7a53f4f55724532eebd68cf78b0ca2fb1869101be15f9c",
+  "files": {
+    "config.json": "504a6b58c4271583724e66584b6b7698aea18450209df6b2f7582df0e89cee59",
+    "generation_config.json": "8c970692323e3ea0e9b8b0a4dca79388d31226e41f83c9fd6014804280ebf6e8",
+    "tokenizer.json": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+    "tokenizer_config.json": "10264e61587b4a73734833b46fec925b0418e41af554e7f9f6f0275626df8823",
+    "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+    "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+    "model.safetensors": "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba"
+  }
+}

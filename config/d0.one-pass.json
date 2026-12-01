@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "base_model": "Qwen/Qwen3-0.6B-Base",
+  "seed": 42,
+  "shared": {
+    "max_sequence_length": 2048,
+    "micro_batch_size": 1,
+    "gradient_accumulation": 16,
+    "assistant_token_budget": 24597,
+    "budget_tolerance_fraction": 0.01,
+    "warmup_fraction": 0.03,
+    "weight_decay": 0.01,
+    "max_grad_norm": 1.0,
+    "gradient_checkpointing": true,
+    "dev_max_new_tokens": 512,
+    "profile_steps": 20
+  },
+  "candidates": {
+    "SC-L32-a": {
+      "method": "lora",
+      "learning_rate": 0.0001
+    },
+    "SC-L32-b": {
+      "method": "lora",
+      "learning_rate": 0.0002
+    },
+    "SC-F-a": {
+      "method": "full",
+      "learning_rate": 1E-05
+    },
+    "SC-F-b": {
+      "method": "full",
+      "learning_rate": 2E-05
+    }
+  },
+  "lora": {
+    "target_modules": "all-linear",
+    "r": 32,
+    "lora_alpha": 64,
+    "lora_dropout": 0.05
+  },
+  "smoke": {
+    "max_sequence_length": 128,
+    "gradient_accumulation": 2,
+    "gradient_checkpointing": false,
+    "dev_max_new_tokens": 8,
+    "profile_steps": 2
+  }
+}

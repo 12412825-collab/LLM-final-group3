@@ -70,6 +70,7 @@ def smoke(args, runner):
     torch.set_num_threads(1)
     args.output.mkdir(parents=True, exist_ok=False)
     initial, template, prepared, tokenizer, model_info = build_fixture(args.output, runner, extra_qa=True)
+    check_answer_section(tokenizer, runner)
     configuration, settings = runner.load_config(args.config, toy=True)
     splits, manifest = runner.load_splits(prepared, toy=True)
     encoded, _, counts = runner.encode_splits(splits, tokenizer, TEMPLATE, settings)
@@ -113,3 +114,21 @@ def smoke(args, runner):
                 "paired_comparison": comparison}
     runner.write_object(args.output / "smoke_summary.json", evidence)
     return evidence
+
+
+def check_answer_section(tokenizer, runner):
+    """Keep the direct Answer prefix and the assistant loss span aligned."""
+    template = (
+        "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' }}"
+        "{% if m.role == 'assistant' %}{{ 'Answer:\\n' }}{% endif %}"
+        "{{ m.content + '<|im_end|>\\n' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\nAnswer:\\n' }}{% endif %}"
+    )
+    for rationale in ("", "6 - 4 = 2"):
+        row = {"question": "How many remain?", "answer": "2", "rationale": rationale}
+        item = runner.encode_row(row, tokenizer, template)
+        assert item.labels[:len(item.prompt_ids)] == (-100,) * len(item.prompt_ids)
+        supervised = [token for token in item.labels if token != -100]
+        assert supervised[-1] == tokenizer.convert_tokens_to_ids("<|im_end|>")
+        expected = (rationale + "\n\n" if rationale else "") + r"\boxed{2}"
+        assert tokenizer.decode(supervised[:-1], skip_special_tokens=False) == expected

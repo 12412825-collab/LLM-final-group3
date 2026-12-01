@@ -1,0 +1,4 @@
+*.sh text eol=lf
+config/d0.*.json text eol=lf
+
+config/d0.one-pass.json -text whitespace=cr-at-eol

@@ -16,6 +16,8 @@
 
 ## 用 VS Code 运行
 
+队员可在校内通过 VS Code Remote-SSH 生成冻结 D0，运行 20 步验收或完整首轮 All-linear LoRA，并查看日志和重载证据。[D0 队员复跑手册](docs/TEAM_D0.md) · [训练 Issue #5](https://github.com/12412825-collab/LLM-final-group3/issues/5)
+
 ```sh
 git clone https://github.com/12412825-collab/LLM-final-group3.git
 cd LLM-final-group3
