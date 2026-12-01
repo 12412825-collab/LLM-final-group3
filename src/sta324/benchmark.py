@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from .benchmark_config import load_config
-from .evaluation import load_predictions, load_validation, score_predictions
+from .evaluation import load_legacy_predictions, load_predictions, load_validation, score_predictions
 
 
 _KNOWN_COURSE_CATEGORIES = {
@@ -24,7 +24,9 @@ def main(argv=None):
         command.add_argument("--validation", type=Path, help="Required in --toy mode; otherwise may use the configured environment variable")
         command.add_argument("--toy", action="store_true", help="Explicitly label synthetic local fixtures and bypass the formal row count")
         if name == "score":
-            command.add_argument("--predictions", type=Path, required=True)
+            source = command.add_mutually_exclusive_group(required=True)
+            source.add_argument("--predictions", type=Path, help="Ordered predictions JSONL")
+            source.add_argument("--legacy-batches", type=Path, help="Private directory of saved vLLM batch JSON arrays")
     args = parser.parse_args(argv)
 
     try:
@@ -36,14 +38,16 @@ def main(argv=None):
         if args.command == "validate":
             report = {"validation_rows": len(rows)}
         else:
+            predictions = (load_legacy_predictions(args.legacy_batches, rows, path) if args.legacy_batches
+                           else load_predictions(args.predictions))
             if not args.toy:
                 rows = [row if row.perturbation_type in _KNOWN_COURSE_CATEGORIES
                         else replace(row, perturbation_type="(other)") for row in rows]
-            report = score_predictions(rows, load_predictions(args.predictions))
+            report = {"scoring_version": 2, **score_predictions(rows, predictions)}
     except ValueError as error:
         parser.error(str(error))
     result = {
-        "status": "TOY / NOT OFFICIAL" if args.toy else "LOCAL VALIDATION / NOT OFFICIAL",
+        "status": "TOY / NOT OFFICIAL" if args.toy else "LOCAL_METRIC",
         "experiment_id": config.experiment_id,
         **report,
     }

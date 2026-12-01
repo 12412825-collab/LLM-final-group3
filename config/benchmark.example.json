@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "experiment_id": "E000",
   "model_name": "Qwen3-0.6B-Base",
   "expected_validation_rows": 1000,
@@ -17,6 +17,7 @@
   },
   "scoring": {
     "answer_matching": "rational_or_text_exact",
-    "unscored_reference": "None"
+    "unanswerable_reference": "None",
+    "unanswerable_matching": "explicit_unanswerable_v1"
   }
 }

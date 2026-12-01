@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import re
 
+from .evaluation import UNANSWERABLE_REFERENCE
+
 
 MODEL_NAME = "Qwen3-0.6B-Base"
 MAX_NEW_TOKENS = 9012
 MATCHING_RULE = "rational_or_text_exact"
-UNSCORED_REFERENCE = "None"
+UNANSWERABLE_MATCHING_RULE = "explicit_unanswerable_v1"
 
 
 @dataclass(frozen=True)
@@ -73,7 +75,7 @@ def _integer(value, lower, upper, field):
 
 
 def load_config(path):
-    """Parse version 1 config without probing the filesystem for course assets."""
+    """Parse version 2 config without probing the filesystem for course assets."""
     try:
         with Path(path).open(encoding="utf-8-sig") as stream:
             data = json.load(stream, object_pairs_hook=_strict_object)
@@ -81,7 +83,7 @@ def load_config(path):
         raise ValueError("benchmark configuration could not be read as a JSON object") from None
     _fields(data, {"schema_version", "experiment_id", "model_name", "expected_validation_rows",
                    "assets", "decoding", "scoring"}, "root")
-    _integer(data["schema_version"], 1, 1, "schema_version")
+    _integer(data["schema_version"], 2, 2, "schema_version")
     if not isinstance(data["experiment_id"], str) or re.fullmatch(r"E[0-9]{3}", data["experiment_id"]) is None:
         raise ValueError("configuration experiment_id must be E followed by three digits")
     if data["model_name"] != MODEL_NAME:
@@ -105,7 +107,11 @@ def load_config(path):
     _integer(decoding["max_new_tokens"], 1, MAX_NEW_TOKENS, "decoding.max_new_tokens")
     _integer(decoding["seed"], 0, 2**32 - 1, "decoding.seed")
 
-    if data["scoring"] != {"answer_matching": MATCHING_RULE, "unscored_reference": UNSCORED_REFERENCE}:
-        raise ValueError("configuration scoring must use rational_or_text_exact with the literal None sentinel")
+    if data["scoring"] != {
+        "answer_matching": MATCHING_RULE,
+        "unanswerable_reference": UNANSWERABLE_REFERENCE,
+        "unanswerable_matching": UNANSWERABLE_MATCHING_RULE,
+    }:
+        raise ValueError("configuration scoring must specify rational_or_text_exact and explicit_unanswerable_v1 for None")
     return BenchmarkConfig(data["experiment_id"], data["model_name"], data["expected_validation_rows"],
                            AssetConfig(**assets), DecodingConfig(**decoding))
