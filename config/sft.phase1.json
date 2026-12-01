@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "base_model": "Qwen3-0.6B-Base",
+  "provenance_state": "DATA_PROVENANCE_PENDING",
+  "seed": 42,
+  "max_sequence_length": 2048,
+  "assistant_loss_only": true,
+  "lora": {"rank": 16, "alpha": 32, "dropout": 0.05, "target_modules": ["q_proj", "v_proj"]},
+  "short_run": {"max_steps": 32, "batch_size": 1, "gradient_accumulation": 16, "learning_rate": 0.0002, "precision": "bf16"}
+}

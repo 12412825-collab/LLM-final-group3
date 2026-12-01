@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -19,6 +20,29 @@ _BOX = re.compile(r"\\(?:boxed|fbox)[ \t]*\{")
 _BRACE = re.compile(r"\\[{}\\]|[{}]")
 _NUMBER = re.compile(r"[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,2})?")
 _FRACTION = re.compile(r"([+-]?)\\(?:frac|dfrac|tfrac)\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+_WRAPPED_TEXT = re.compile(r"\\(?:text|texttt|mathrm)\{([^{}]+)\}")
+_LEGACY_BATCH = re.compile(r"batch_([0-9]{1,6})\.json")
+_UNANSWERABLE = re.compile(
+    r"""
+    (?:
+        none | unanswerable |
+        (?:there\ is\ )? no\ (?:unique\ )? (?:answer|solution) |
+        (?:there\ is\ )? (?:insufficient|not\ enough)\ information
+            (?:\ to\ (?:answer\ the\ question|solve\ the\ problem|
+                        determine\ (?:the|a\ unique)\ (?:answer|result)))? |
+        (?:(?:the|this)\ (?:problem|question|answer|result)|it|a\ unique\ (?:answer|result))[ ]
+            (?:is\ unanswerable|(?:cannot|can\ not|can't)\ be\ (?:answered|determined|solved)) |
+        (?:cannot|can\ not|can't)\ be\ (?:answered|determined|solved) |
+        (?:the|this)\ (?:problem|question)\ (?:does\ not|doesn't)\ have\ a\ unique\ (?:answer|solution) |
+        (?:it\ is\ )? impossible\ to\ (?:answer\ the\ question|
+                                       determine\ (?:the|a\ unique)\ (?:answer|result)) |
+        无法确定 | 无法作答 | 无法回答 | 信息不足 | 无解
+    )
+    (?:\ (?:as\ stated|(?:from|with)\ the\ (?:given|provided|available)\ information))?
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+UNANSWERABLE_REFERENCE = "None"
 
 
 @dataclass(frozen=True)
@@ -85,8 +109,8 @@ def load_predictions(path):
             if set(record) not in ({"completion"}, {"row", "completion"}):
                 raise ValueError(f"predictions line {line}: expected only completion and optional row")
             completion = record.get("completion")
-            if not isinstance(completion, str):
-                raise ValueError(f"predictions line {line}: completion must be a string")
+            if completion is not None and not isinstance(completion, str):
+                raise ValueError(f"predictions line {line}: completion must be a string or null")
             if "row" in record and (type(record["row"]) is not int or record["row"] != line - 1):
                 raise ValueError(f"predictions line {line}: row must match the zero-based line index")
             completions.append(completion)
@@ -94,6 +118,62 @@ def load_predictions(path):
         raise ValueError("predictions must be valid UTF-8") from None
     except OSError:
         raise ValueError("predictions file could not be read") from None
+    return completions
+
+
+def _legacy_json(path):
+    with path.open(encoding="utf-8-sig") as stream:
+        return json.load(stream, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+
+
+def load_legacy_predictions(directory, rows, validation_path):
+    """Convert private vLLM batch arrays into aligned completions without exporting raw metadata."""
+    directory = Path(directory)
+    completions = []
+    try:
+        metadata = directory / "config.json"
+        if metadata.exists():
+            saved_config = _legacy_json(metadata)
+            if not isinstance(saved_config, dict):
+                raise ValueError("legacy config must be an object")
+            if "validation_sha256" in saved_config:
+                with Path(validation_path).open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if saved_config["validation_sha256"] != digest:
+                    raise ValueError("legacy validation SHA-256 does not match the provided validation")
+        batches = []
+        for path in directory.iterdir():
+            match = _LEGACY_BATCH.fullmatch(path.name)
+            if match:
+                batches.append((int(match.group(1)), path))
+        if not batches:
+            raise ValueError("legacy directory contains no prediction batches")
+        for start, path in sorted(batches, key=lambda batch: batch[0]):
+            if start != len(completions):
+                raise ValueError("legacy batch offsets must match the next zero-based validation row")
+            records = _legacy_json(path)
+            if not isinstance(records, list) or not records:
+                raise ValueError("legacy prediction batch must be a nonempty array")
+            for record in records:
+                index = len(completions)
+                if (
+                    not isinstance(record, dict)
+                    or type(record.get("row")) is not int
+                    or record["row"] != index
+                    or index >= len(rows)
+                ):
+                    raise ValueError(f"legacy row {index}: index must match validation order")
+                row = rows[index]
+                if record.get("reference") != row.answer or record.get("perturbation_type") != row.perturbation_type:
+                    raise ValueError(f"legacy row {index}: reference or category does not match validation")
+                completion = record.get("completion")
+                if "completion" not in record or (completion is not None and not isinstance(completion, str)):
+                    raise ValueError(f"legacy row {index}: completion must be a string or null")
+                completions.append(None if record.get("finish_reason") in ("abort", "error") else completion)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError("legacy predictions could not be read as UTF-8 JSON") from None
+    if len(completions) != len(rows):
+        raise ValueError("legacy prediction count must match validation count")
     return completions
 
 
@@ -147,8 +227,16 @@ def _number(text):
     return sign * values[0] / values[1] if values[1] else None
 
 
+def _is_unanswerable(value):
+    normalized = _normalized(value.strip().rstrip(".!。！")).replace("’", "'")
+    wrapped = _WRAPPED_TEXT.fullmatch(normalized)
+    if wrapped:
+        normalized = wrapped[1].strip()
+    return _UNANSWERABLE.fullmatch(normalized.rstrip(".!。！")) is not None
+
+
 def extract_final_answer(completion):
-    """Use the last box, an explicit answer, or a standalone final numeric line."""
+    """Use the last box, an explicit answer, or a standalone final result."""
     response = completion.rsplit("</think>", 1)[-1]
     marker = None
     for marker in _ANSWER.finditer(response):
@@ -165,15 +253,16 @@ def extract_final_answer(completion):
         return None
     if marker and (len(lines) == 1 or response[0] not in "\r\n"):
         return lines[0]
-    return lines[-1] if _number(lines[-1]) is not None else None
+    final = lines[-1]
+    return final if _number(final) is not None or _is_unanswerable(final) else None
 
 
 def match_answer(prediction, reference):
-    """Match exact rational values, then case-sensitive, normalized text."""
-    if reference.strip() == "None":
-        return None
+    """Match explicit unanswerable outcomes, rational values, or normalized text."""
     if prediction is None:
         return False
+    if reference.strip() == UNANSWERABLE_REFERENCE:
+        return _is_unanswerable(prediction)
     boxed, reference_value = _last_box(_normalized(reference))
     if boxed:
         if not reference_value:
@@ -187,28 +276,39 @@ def match_answer(prediction, reference):
 
 
 def score_predictions(rows, completions):
-    """Aggregate one completion per row and keep scoring denominators explicit."""
+    """Count every row, while distinguishing generation, extraction and answer errors."""
     if len(rows) != len(completions):
         raise ValueError("prediction count must match validation count")
 
     def counts():
-        return {"total": 0, "scored": 0, "unscored": 0, "correct": 0, "extracted": 0}
+        return {"total": 0, "correct": 0, "generation_failure": 0,
+                "extraction_failure": 0, "incorrect_answer": 0, "extracted": 0}
 
     overall = counts()
+    none_reference = counts()
+    non_none_reference = counts()
     groups = defaultdict(counts)
     for row, completion in zip(rows, completions):
-        answer = extract_final_answer(completion)
-        verdict = match_answer(answer, row.answer)
-        for summary in (overall, groups[row.perturbation_type]):
+        if completion is None or not completion.strip():
+            outcome = "generation_failure"
+        else:
+            answer = extract_final_answer(completion)
+            if answer is None:
+                outcome = "extraction_failure"
+            else:
+                outcome = "correct" if match_answer(answer, row.answer) else "incorrect_answer"
+        subset = none_reference if row.answer.strip() == UNANSWERABLE_REFERENCE else non_none_reference
+        for summary in (overall, subset, groups[row.perturbation_type]):
             summary["total"] += 1
-            summary["scored"] += verdict is not None
-            summary["unscored"] += verdict is None
-            summary["correct"] += verdict is True
-            summary["extracted"] += answer is not None
-    for summary in (overall, *groups.values()):
+            summary[outcome] += 1
+    for summary in (overall, none_reference, non_none_reference, *groups.values()):
         total = summary["total"]
-        scored = summary["scored"]
-        summary["accuracy"] = summary["correct"] / scored if scored else None
-        summary["scoring_coverage"] = scored / total if total else None
+        summary["extracted"] = summary["correct"] + summary["incorrect_answer"]
+        summary["accuracy"] = summary["correct"] / total if total else None
         summary["answer_extraction_rate"] = summary["extracted"] / total if total else None
-    return {"overall": overall, "by_perturbation_type": dict(sorted(groups.items()))}
+    return {
+        "overall": overall,
+        "non_none_reference": non_none_reference,
+        "none_reference": none_reference,
+        "by_perturbation_type": dict(sorted(groups.items())),
+    }
