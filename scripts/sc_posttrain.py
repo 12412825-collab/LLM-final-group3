@@ -17,9 +17,10 @@ import sc_train
 from sc_rollouts import verified_checkpoint
 from sc_train import (BASE_ID, BASE_WEIGHTS_SHA256, MODEL_NAME, encode_row, fingerprint, install_adapter,
                       read_object, sha, train_model, verify_base)
-from sta324.sc_arch_rollouts import (MAX_UPDATES, Generated, RolloutStore, audit, bounded_training_plan, collect,
-                                    completion_record, digest, generation_record, offline_reward,
-                                    reviewed_training_rows, settings)
+from sta324.sc_arch_rollouts import (MAX_UPDATES, Generated, RolloutStore, audit, bounded_training_plan, canonical_answer,
+                                    collect, completion_record, digest, generation_record, offline_reward, question_key,
+                                    reviewed_training_rows, settings, text_hash)
+from sta324.sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives
 
 
 LORA = {"target_modules": "all-linear", "r": 32, "lora_alpha": 64, "lora_dropout": 0.05}
@@ -33,8 +34,10 @@ def pool(args):
         return sc_arch_data.load_d0_pool(args.prepared, args.approval, limit=args.questions, seed=args.seed)
     if not args.pool_manifest_sha256:
         raise ValueError("a finalized Solo pool requires its externally reviewed manifest SHA-256")
+    ledger = (args.output if args.action == 'collect' else args.rollouts) / 'rollouts.sqlite3'
+    canonical = not ledger.is_file() or ledger_contract(ledger)['schema_version'] == 3
     return sc_arch_data.load_solo_pool(args.prepared, args.approval, limit=args.questions, seed=args.seed,
-                                      expected_manifest_sha256=args.pool_manifest_sha256)
+                                      expected_manifest_sha256=args.pool_manifest_sha256, canonical=canonical)
 
 
 def checkpoint(args, source):
@@ -203,6 +206,8 @@ def collect_run(args, rows, source, model_dir, template, parent):
                 "checkpoint": recorded_parent(parent), "eos_ids": eos, "model_dtype": "bfloat16", "backend": "transformers",
                 "seed_algorithm": "sha256-v1", "torch": torch.__version__, "transformers": version("transformers"),
                 "generation_api": "transformers-v5-explicit-config", "use_checkpoint_generation_defaults": False}
+    if source.get('question_identity') == IDENTITY_VERSION:
+        contract.update(schema_version=3, question_identity=IDENTITY_VERSION)
     if args.output.exists() and not (args.output / "rollouts.sqlite3").is_file():
         raise ValueError("choose a new output directory or resume an existing rollout ledger")
     args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -245,7 +250,8 @@ def recorded_parent(parent):
 def offline(args, rows, source, parent, model_dir, template):
     path = args.rollouts / "rollouts.sqlite3"
     contract = ledger_contract(path)
-    if (contract["kind"] != "offline-rollouts" or contract["schema_version"] != 2 or contract["source"] != source
+    if (contract["kind"] != "offline-rollouts" or contract["schema_version"] not in {2, 3} or contract["source"] != source
+            or contract.get('question_identity') != source.get('question_identity')
             or contract["checkpoint"] != recorded_parent(parent)):
         raise ValueError("offline rollout data have different source or checkpoint lineage")
     tokenizer, eos = local_tokenizer(model_dir, template)
@@ -449,20 +455,21 @@ def grpo_rollout_hook(rows, store, make_generate, encode_prompt, eos, args):
                 or trainer.state.global_step >= args.max_updates):
             raise ValueError("unexpected TRL prompt group before online generation")
         row = by_question[prompts[0]]
+        key = question_key(row, store.contract)
         generate = make_generate(trainer)
         ids = []
         unscorable = 0
         for index in range(1, args.generations + 1):
-            status, seed = store.reserve(row["id"], index)
+            status, seed = store.reserve(key, index)
             if status != "reserved":
                 raise ValueError("online rollout would repeat a question or exceed its token budget")
             try:
                 sample = generate(row["question"], args.max_tokens, seed)
                 record = generation_record(sample, eos, args.max_tokens)
             except Exception:
-                store.settle(row["id"], index, None)
+                store.settle(key, index, None)
                 raise
-            store.settle(row["id"], index, record)
+            store.settle(key, index, record)
             reward = offline_reward(row, record)
             unscorable += reward.value is None
             ids.append(sample.ids)
@@ -481,6 +488,8 @@ class RewardWarningFilter(logging.Filter):
 
 
 def verify_grpo_admission(args, report):
+    if report.get('question_identity') != IDENTITY_VERSION:
+        raise ValueError('legacy or development rollout evidence cannot admit optimizer updates; use a newly frozen canonical pool')
     online = {"seed": args.seed, "attempts_per_question": args.generations, "max_tokens": args.max_tokens,
               "temperature": args.temperature, "top_p": args.top_p, "eos_ids": [151643, 151645]}
     if report["sampling"] != online:
@@ -489,16 +498,27 @@ def verify_grpo_admission(args, report):
         raise ValueError("GRPO requires at least one fully scored offline group with mixed mathematical rewards")
 
 
+def select_grpo_questions(args, rows, report):
+    verified_mixed = {group['identity_sha256'] for group in report['canonical_question_groups']['groups']
+                      if group['status'] == 'complete_mixed'}
+    available = [row for row in canonical_representatives(rows, canonical_answer)
+                 if text_hash(canonical_question_id(row)) in verified_mixed]
+    selected = available[:args.max_updates]
+    if len(available) != len(verified_mixed) or len(selected) < args.min_mixed_groups:
+        raise ValueError('the selected optimizer plan lacks the minimum number of bound, complete mixed groups')
+    if len(selected) * args.generations * args.max_tokens > args.token_budget:
+        raise ValueError('GRPO token budget must cover the selected update plan at its maximum length')
+    return selected
+
+
 def grpo(args, rows, source, parent, model_dir, template, offline_report):
     if not 2 <= args.generations <= 8:
         raise ValueError("short GRPO allows 2–8 generations per question")
     verify_grpo_admission(args, offline_report)
-    selected = rows[:args.max_updates]
+    selected = select_grpo_questions(args, rows, offline_report)
     max_steps = len(selected)
     budget = settings(seed=args.seed, attempts=args.generations, max_tokens=args.max_tokens,
                       token_budget=args.token_budget, temperature=args.temperature, top_p=args.top_p)
-    if not max_steps or max_steps * args.generations * args.max_tokens > args.token_budget:
-        raise ValueError("GRPO token budget must cover the selected update plan at its maximum length")
     try:
         actual_trl = version("trl")
         from datasets import Dataset
@@ -517,7 +537,8 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
     lookup = {row["question"]: row for row in selected}
     contract = {**budget, "source": source, "checkpoint": parent, "eos_ids": eos, "kind": "grpo-online",
                 "loss_type": args.loss_type, "trl": actual_trl, "planned_updates": max_steps,
-                "selected_ids_sha256": digest([row["id"] for row in selected])}
+                'question_identity': IDENTITY_VERSION,
+                "selected_ids_sha256": digest([canonical_question_id(row) for row in selected])}
     dataset = Dataset.from_list([{"prompt": row["question"]} for row in selected])
 
     def strict_math_reward(prompts, completion_ids, **unused):
@@ -650,6 +671,8 @@ def cli(argv=None):
         if args.action == "collect":
             return collect_run(args, rows, source, model_dir, template, parent)
         report, reviewable, reward_rows = offline(args, rows, source, parent, model_dir, template)
+        if training and report.get('question_identity') != IDENTITY_VERSION:
+            raise ValueError('legacy rollouts remain available for CPU review only; training needs a newly frozen canonical pool')
         if args.action == "reward":
             if args.decisions is not None:
                 if args.reward_ledger is None or source["usage"] != "training":
