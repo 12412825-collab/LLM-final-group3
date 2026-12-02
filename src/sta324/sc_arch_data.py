@@ -18,7 +18,8 @@ _CAP = 64
 _VIEWS = {"D1": "D1.paired.jsonl", "D2": "D2.paired.jsonl", "short-only": "short-only.jsonl"}
 _LEDGERS = ("group-members.jsonl", "group-edges.jsonl", "lineage.jsonl", "source-index.jsonl",
             "dispositions.jsonl", "quarantine.jsonl")
-_TUPLE = re.compile(r"\((-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?)+)\)", re.ASCII)
+_TUPLE_COMPONENT = r"-?\d+(?:\.\d+|/[1-9]\d*)?"
+_TUPLE = re.compile(rf"\({_TUPLE_COMPONENT}(?:,{_TUPLE_COMPONENT})+\)", re.ASCII)
 _WARC = re.compile(r"<urn:uuid:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})>", re.IGNORECASE | re.ASCII)
 _STOP_IDS = [151643, 151645]
 _TOKENIZER_FILES = {"config.json", "generation_config.json", "merges.txt", "tokenizer.json",
@@ -150,8 +151,15 @@ def _split_records(train, dev, dev_sha256):
 def _adapt_solo(row, lineage, version, variant):
     fields = {"candidate_id", "split", "group_id", "document_id", "answer", "answer_type", "review_origin",
               "target_origin", "dataset_version", "family", "narrow_structure_key", "variant", "messages"}
+    projected = row.get("target_origin") == "certified_course_source_projection"
+    constructed = (
+        row.get("target_origin") == "certified_course_source_constructed_relation"
+        and version.endswith("-v2")
+        and variant == "short_only"
+        and lineage.get("verifier") == "source-construction-v2"
+    )
     if (set(row) != fields or row["split"] != "train" or row["variant"] != variant
-            or row["target_origin"] != "certified_course_source_projection" or row["review_origin"] != "automated"
+            or not (projected or constructed) or row["review_origin"] != "automated"
             or row["dataset_version"] != version
             or any(not isinstance(row[key], str) or not row[key].strip() for key in fields - {"messages"})):
         raise ValueError("unexpected Solo training row field or origin")
