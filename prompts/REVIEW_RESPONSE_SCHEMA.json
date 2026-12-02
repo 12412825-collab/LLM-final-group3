@@ -1,0 +1,16 @@
+{
+  "schema_version": "sta324.automated.review.v1",
+  "candidate_id": "COPY_FROM_JOB",
+  "source_text_hash": "COPY_AND_VERIFY",
+  "review_origin": "automated",
+  "is_human": false,
+  "source_projection": {"question_spans": [], "solution_spans": [], "answer_spans": [], "missing_context": [], "status": "NOT_RUN"},
+  "question_only_model": {"quantities": [], "units": [], "constraints": [], "target": null, "assumptions": [], "evidence_spans": [], "status": "NOT_RUN"},
+  "verification": {"checker": null, "version": null, "spec": null, "result": "NOT_RUN", "counterexample": null},
+  "disposition": "UNSUPPORTED",
+  "short_target_supported": false,
+  "source_cot_supported": false,
+  "protected_split_checked": false,
+  "confidence_probability": null,
+  "training_target_contains_review_text": false
+}
