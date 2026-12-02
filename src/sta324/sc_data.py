@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import tempfile
 import unicodedata
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
 from . import evaluation, sft
@@ -20,6 +21,10 @@ _WORD = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)|[^\W\d_]+|[^\s]", re.UNICODE)
 _NUMERIC = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
 _NEAR_DUPLICATE_THRESHOLD = Fraction(4, 5)
 _MATH_PUNCTUATION = str.maketrans({"−": "-", "⁄": "/", "∕": "/"})
+_WARC_UUID = re.compile(
+    r"urn:uuid:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.IGNORECASE | re.ASCII,
+)
 _BOUNDED_LINEAR = re.compile(
     r"Find integer x in \[(-?\d{1,6}), (-?\d{1,6})\] such that "
     r"(-?\d{1,6})\*x ([+-]) (\d{1,6}) = (-?\d{1,8})\.", re.ASCII
@@ -202,7 +207,9 @@ def deduplicate_source_qa(rows):
             counts["conflicting_exact_question_groups"] += 1
             counts["conflicting_exact_question_rows"] += len(matches)
             continue
-        selected.append(min(matches, key=lambda row: (not bool(row.get("rationale")), row["id"])))
+        selected.append(min(matches, key=lambda row: (
+            bool(row.get("document_identity_unverified")), not bool(row.get("rationale")), row["id"]
+        )))
         counts["duplicate_equivalent_qa_rows"] += len(matches) - 1
 
     doc_cluster = {}
@@ -223,10 +230,108 @@ def deduplicate_source_qa(rows):
     return normalized, dict(counts)
 
 
-def _course_qa(archive, approval_path):
+def _canonical_source_url(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 4096:
+        return ""
+    try:
+        url = urlsplit(value.strip())
+        if url.scheme not in {"https", "http"} or not url.hostname or "@" in url.netloc:
+            return ""
+        host = url.hostname.casefold()
+        if ":" in host:
+            host = f"[{host}]"
+        if url.port is not None and (url.scheme, url.port) not in {("http", 80), ("https", 443)}:
+            host = f"{host}:{url.port}"
+        query = urlencode(sorted(
+            (key, val) for key, val in parse_qsl(url.query, keep_blank_values=True, max_num_fields=100)
+            if not key.casefold().startswith("utm_") and key.casefold() not in {"fbclid", "gclid"}
+        ))
+        return urlunsplit((url.scheme, host, url.path or "/", query, ""))
+    except ValueError:
+        return ""
+
+
+def _warc_record_key(value):
+    """Canonical UUID for a WARC record identifier."""
+    if not isinstance(value, str) or len(value) > 64:
+        return ""
+    value = value.strip()
+    if value.startswith("<") and value.endswith(">"):
+        value = value[1:-1]
+    match = _WARC_UUID.fullmatch(value)
+    return match[1].lower() if match else ""
+
+
+def get_warc_id(source):
+    """Return the verified raw WARC ID so existing D0 digests remain comparable."""
+    metadata = source.get("metadata")
+    nested = metadata.get("warc_id") if isinstance(metadata, dict) else None
+    top_level = source.get("warc_id")
+    nested_key, top_level_key = _warc_record_key(nested), _warc_record_key(top_level)
+    if nested_key and top_level_key and nested_key != top_level_key:
+        raise ValueError("conflicting metadata and top-level WARC record IDs")
+    if nested_key:
+        return nested
+    return top_level if top_level_key else ""
+
+
+def _raw_document_key(raw_id, ordinal):
+    return _digest(["archive-raw-id", raw_id]) if raw_id else _digest(["archive-ordinal", ordinal])
+
+
+class _SourceDocuments:
+    def __init__(self, *, raw_id_documents=False):
+        self.parents = {}
+        self.stable = set()
+        self.raw_id_documents = raw_id_documents
+
+    def root(self, key):
+        while self.parents[key] != key:
+            self.parents[key] = self.parents[self.parents[key]]
+            key = self.parents[key]
+        return key
+
+    def add(self, source, ordinal):
+        raw_id = sft._clean(source.get("id"))
+        raw = _raw_document_key(raw_id, ordinal)
+        meta = source.get("metadata")
+        containers = (source, meta) if isinstance(meta, dict) else (source,)
+        aliases = {
+            _digest(["source-document-id", ident])
+            for record in containers for field in ("document_id", "source_doc_id", "source_document_id", "doc_id")
+            if (ident := sft._clean(record.get(field))) and len(ident) <= 512
+        } | {
+            _digest(["source-url", url])
+            for record in containers for field in ("url", "source_url", "original_url", "canonical_url")
+            if (url := _canonical_source_url(record.get(field)))
+        }
+        if warc := _warc_record_key(get_warc_id(source)):
+            aliases.add(_digest(["source-warc-record-id", warc]))
+        self.stable.update(aliases)
+        if self.raw_id_documents and raw_id:
+            self.stable.add(raw)
+        for key in aliases | {raw}:
+            self.parents.setdefault(key, key)
+        for alias in aliases:
+            first, second = sorted((self.root(alias), self.root(raw)))
+            self.parents[second] = first
+        return raw
+
+
+def _course_qa(archive, approval_path, *, observe_source=None, observe_document_groups=None,
+               allow_insufficient=False, group_document_aliases=False):
     approval = sft._approval(approval_path)
     counts = Counter()
     rows = []
+    raw_id_documents = False
+    if group_document_aliases and {"document_id_field", "document_id_evidence"}.intersection(approval):
+        explanation = approval.get("document_id_evidence")
+        if approval.get("document_id_field") != "id" or not isinstance(explanation, str) or not explanation.strip():
+            raise ValueError("the optional one-original-document-per-id schema needs explicit evidence")
+        raw_id_documents = True
+    documents = _SourceDocuments(raw_id_documents=raw_id_documents) if group_document_aliases else None
+    if observe_document_groups and not documents:
+        raise ValueError("source group observation requires document alias grouping")
     with archive.open("rb") as stream:
         archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         if archive_sha256 != approval["archive_sha256"].lower():
@@ -237,23 +342,43 @@ def _course_qa(archive, approval_path):
                 counts["source_rows"] += 1
                 if not isinstance(source, dict):
                     counts["malformed_rows"] += 1
+                    if observe_source:
+                        observe_source(ordinal, {}, ("", "", ""))
                     continue
                 if source.get("split") not in (None, "train", "training") or sft.EVALUATION_MARKERS.intersection(source):
                     raise ValueError(f"non-training source record at archive row {ordinal}")
+                document_id = documents.add(source, ordinal) if documents else (
+                    sft._clean(source.get("id")) or f"source-{ordinal}"
+                )
                 question, answer, rationale = sft._source_parts(source)
+                if observe_source:
+                    observe_source(ordinal, source, (question, answer, rationale))
                 if not question or not answer or sft.SPECIAL.search(question + "\n" + answer):
                     counts["no_explicit_qa"] += 1
                     continue
-                row = {"id": f"source-{ordinal}", "source_doc_id": sft._clean(source.get("id")) or f"source-{ordinal}",
-                       "question": question, "answer": answer}
+                row = {"id": f"source-{ordinal}", "source_doc_id": document_id, "question": question, "answer": answer}
                 if rationale and rationale != answer and not sft.SPECIAL.search(rationale):
                     row["rationale"] = rationale
                 rows.append(row)
     if counts["source_rows"] != sft.COURSE_ROWS:
         raise ValueError(f"expected exactly {sft.COURSE_ROWS} course source records")
+    if documents:
+        stable = {documents.root(key) for key in documents.stable}
+        counts["stable_document_components"] = len(stable)
+        if observe_document_groups:
+            def lookup(raw_id, ordinal):
+                group = documents.root(_raw_document_key(sft._clean(raw_id), ordinal))
+                return group, group in stable
+
+            observe_document_groups(lookup)
+        for row in rows:
+            row["source_doc_id"] = documents.root(row["source_doc_id"])
+            if row["source_doc_id"] not in stable:
+                row["document_identity_unverified"] = True
+                counts["explicit_qa_without_stable_document_identity"] += 1
     rows, deduplicated = deduplicate_source_qa(rows)
     counts.update(deduplicated)
-    if len(rows) < 2:
+    if len(rows) < 2 and not allow_insufficient:
         raise ValueError(
             f"only {len(rows)} unambiguous explicit QA rows for internal train/dev "
             f"({counts['no_explicit_qa']} absent or unusable, "
@@ -262,6 +387,7 @@ def _course_qa(archive, approval_path):
     return rows, {
         "scope": "COURSE_SOURCE_VERIFIED", "status": "DATA_PROVENANCE_VERIFIED",
         "archive_sha256": archive_sha256, "approval_sha256": hashlib.sha256(approval_path.read_bytes()).hexdigest(),
+        **({"raw_id_verified_as_original_document": raw_id_documents} if group_document_aliases else {}),
         "source_counts": dict(counts),
     }
 
@@ -274,13 +400,13 @@ def _write_rows(path, rows):
         return {"sha256": hashlib.file_digest(stream, "sha256").hexdigest(), "rows": len(rows)}
 
 
-def _verified_variants(train, dev):
+def _verified_variants(train, dev, augmenter=linear_augment):
     dev_signatures = {frozenset(_shingles(_tokens(row["question"]))) for row in dev}
     seen = {row["question"] for row in train}
     variants = []
     skipped = Counter()
     for source in train:
-        for variant, audit in linear_augment(source):
+        for variant, audit in augmenter(source):
             candidate_signature = _shingles(_tokens(variant["question"]))
             if variant["question"] in seen:
                 skipped["duplicate_training_question"] += 1
@@ -350,7 +476,9 @@ def main(argv=None):
         if args.toy:
             rows, evidence = _TOY_ROWS, {"scope": sft.TOY, "status": "SYNTHETIC_SMOKE"}
         else:
-            rows, evidence = _course_qa(args.archive, args.approval)
+            rows, evidence = _course_qa(args.archive, args.approval, group_document_aliases=True)
+            if any(row.get("document_identity_unverified") for row in rows):
+                raise ValueError("explicit QA has unverified original document identity")
         report = write_splits(rows, evidence, args.output, args.seed, args.dev_fraction, args.augment)
     except (OSError, ValueError, UnicodeError, BadZipFile, RuntimeError) as exc:
         parser.error(str(exc))
