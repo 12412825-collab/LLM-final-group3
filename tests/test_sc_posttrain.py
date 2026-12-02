@@ -13,7 +13,9 @@ sys.path.insert(0, str(ROOT / "src"))
 import sc_posttrain
 import sc_panel
 from sta324.sc_arch_rollouts import (Generated, RolloutStore, audit, bounded_training_plan, collect, completion_record,
-                                    offline_reward, reviewed_training_rows, settings, terminal_box, text_hash)
+                                    extract_statement, group_accounting, offline_reward, reviewed_training_rows, settings,
+                                    terminal_box, text_hash)
+from sta324.sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives
 
 
 ROWS = [{"id": "p1", "question": "Synthetic question one", "answer": "4"},
@@ -190,6 +192,154 @@ class RolloutLedgerTest(unittest.TestCase):
                 self.assertIsNone(result.value)
                 self.assertEqual(result.outcome, reason)
 
+    def test_reference_independent_span_unit_and_exact_comparison(self):
+        completion = "I calculated the total. The turbine produces 3,750 Wh of energy."
+        statement, _, error, _ = extract_statement(completion)
+        self.assertIsNone(error)
+        start, end = statement.span
+        self.assertEqual(statement.raw, completion[start:end])
+        self.assertEqual(statement.evidence()['raw_sha256'], text_hash(completion[start:end]))
+        def verify(gold, unit):
+            return offline_reward({'answer': gold, 'answer_unit': unit,
+                                   'question': 'How many watt-hours does the turbine produce?'},
+                                  {'text': completion, 'finish': 'eos'})
+        good = verify('3.75', 'kWh')
+        self.assertEqual((good.value, good.calculation['candidate']), (1, ['energy', [[3750, 1]]]))
+        wrong = verify('3.75', 'kW')
+        self.assertEqual((wrong.value, wrong.outcome), (0, 'wrong_unit_dimension'))
+        self.assertEqual(good.declaration, wrong.declaration)
+        unbound = offline_reward({'answer': '3.75'}, {'text': 'Answer: 3750 Wh.', 'finish': 'eos'})
+        self.assertEqual(unbound.outcome, 'reference_unit_or_scope_unknown')
+
+    def test_options_explicit_task_failure_and_quantity_scope(self):
+        question = 'How many kilowatt-hours does it deliver over 3 days?\n\n- A. 1.25 kWh\n- B. 2.5 kWh'
+        row = {'question': question, 'answer': '1.25'}
+        for text, value, reason in (
+            ('The correct answer is A. 1250 Wh.', 1, 'correct'),
+            ('The correct answer is B. 1250 Wh.', None, 'conflicting_option_amount'),
+            ('Answer: 1.25 kWh over 4 days.', 0, 'wrong_quantity_time_scope'),
+            ('Answer: I cannot determine the result from these details.', 0, 'explicit_task_failure'),
+            ('There are several ways to calculate this.', None, 'missing_explicit_final'),
+        ):
+            with self.subTest(text=text):
+                result = offline_reward(row, {'text': text, 'finish': 'eos'})
+                self.assertEqual((result.value, result.outcome), (value, reason))
+
+    def test_multiline_probability_footer_and_competing_claims(self):
+        completion = ('Therefore, the probability of drawing a striped card is:\n' + '\\[\n\\frac{5}{13}\n\\]\n'
+                      'The final reply should be presented clearly.')
+        row = {'answer': '5/13', 'question': 'What is the probability of drawing a striped card?'}
+        good = offline_reward(row, {'text': completion, 'finish': 'eos'})
+        self.assertEqual(good.value, 1)
+        self.assertEqual(good.declaration['start'], 0)
+        competing = offline_reward(row, {'text': 'The probability of drawing a striped card is 4/13. ' + completion,
+                                         'finish': 'eos'})
+        self.assertEqual((competing.value, competing.outcome), (None, 'conflicting_finals'))
+        self.assertEqual(len(competing.declaration['candidates']), 2)
+
+    def test_property_binding_rejects_unrelated_or_opposite_targets_with_same_number(self):
+        for question, completion, answer in (
+            ('What is the distance from Cedar to Ash?', 'The chance is 17.', '17'),
+            ('What is the probability of event Z?', 'The probability of event V is 3/7.', '3/7'),
+            ('What is the chance of recovering?', 'The chance of not recovering is 7/11.', '7/11'),
+            ('What is the chance of event Z from the set {2,5}?',
+             'The chance of event Z from the set {2,9} is 3/7.', '3/7'),
+            ('What is the cost of the glass case?', 'The cost of the metal case is 89.', '89'),
+            ('What is the cost of the case?', r'Final answer: the distance is \boxed{89}.', '89'),
+        ):
+            with self.subTest(question=question):
+                result = offline_reward({'question': question, 'answer': answer}, {'text': completion, 'finish': 'eos'})
+                self.assertEqual((result.value, result.outcome), (None, 'target_property_unbound'))
+                generic = offline_reward({'question': question, 'answer': answer},
+                                         {'text': f'The final answer is {answer}.', 'finish': 'eos'})
+                self.assertEqual(generic.value, 1)
+
+    def test_payment_period_is_bound_to_the_requested_quantity(self):
+        cases = (
+            ('The bond is paid semiannually. What is the annual total payment?', 'Answer: $71 every six months.',
+             0, 'wrong_payment_period'),
+            ('The bond is paid annually. What is the quarterly payment?', 'Answer: $71 every three months.', 1, 'correct'),
+            ('What are the periodic payments for a deposit paid quarterly?', 'Answer: $71 every three months.', 1, 'correct'),
+            ('The bond is paid semiannually. What is the principal amount?', 'Answer: $71 every six months.',
+             None, 'reference_unit_or_scope_unknown'),
+        )
+        for question, text, value, reason in cases:
+            with self.subTest(question=question):
+                row = {'question': question, 'answer': '71', 'answer_unit': 'usd'}
+                result = offline_reward(row, {'text': text, 'finish': 'eos'})
+                self.assertEqual((result.value, result.outcome), (value, reason))
+
+    def test_capability_refusal_is_distinct_from_explicit_underdetermination(self):
+        for answer, text, trusted, value, reason in (
+            ('None', 'I cannot solve it.', True, None, 'capability_refusal_not_unanswerability'),
+            ('None', 'The problem is underdetermined.', True, 1, 'correct_explicit_underdetermination'),
+            ('None', 'None', True, 1, 'correct_literal_none'),
+            ('37', 'I cannot solve it.', True, 0, 'explicit_task_failure'),
+            ('37', 'I cannot solve it.', False, None, 'unverifiable_reference'),
+        ):
+            with self.subTest(answer=answer, text=text):
+                result = offline_reward({'answer': answer, 'reference_trusted': trusted}, {'text': text, 'finish': 'eos'})
+                self.assertEqual((result.value, result.outcome), (value, reason))
+
+    def test_canonical_identity_and_legacy_group_cost(self):
+        stem = 'How much power at 6 mW is requested?'
+        a = {'id': 'a', 'question': stem, 'answer': '3', 'source_doc_id': 'doc', 'cluster_id': 'cluster'}
+        b = {**a, 'id': 'b', 'question': stem + '\n\n**Options:**\n- A. 1\n- B. 3'}
+        self.assertEqual(canonical_question_id(a), canonical_question_id(b))
+        self.assertNotEqual(canonical_question_id(a), canonical_question_id({**a, 'source_doc_id': 'other-doc'}))
+        self.assertNotEqual(canonical_question_id(a), canonical_question_id({**a, 'question': stem.replace('mW', 'MW')}))
+        table = {**a, 'question': 'Read the table:\r\n2 5  \r\n9 ?'}
+        relaid = {**table, 'question': 'Read the table:\n2\n5 9 ?'}
+        self.assertNotEqual(canonical_question_id(table), canonical_question_id(relaid))
+        self.assertEqual(canonical_question_id(table), canonical_question_id({**table,
+                         'question': 'Read the table:\n2 5\n9 ?'}))
+        c = {**a, 'question': 'Which of the following is closest?'}
+        d = {**c, 'id': 'd', 'question': c['question'] + '\n\nOptions:\nA. 1\nB. 3'}
+        self.assertNotEqual(canonical_question_id(c), canonical_question_id(d))
+        self.assertEqual(canonical_representatives([b, a], int), [a])
+        with self.assertRaisesRegex(ValueError, 'inconsistent mathematical references'):
+            canonical_representatives([b, {**a, 'answer': '5'}], int)
+        record = {'canonical_question_id': canonical_question_id(a), 'generation_state': 'complete',
+                  'charged_completion_tokens': 3, 'completion_tokens': 3, 'prompt_tokens': 5}
+        entries = [{**record, 'question_id': key, 'attempt': index, 'reward': reward}
+                   for key in ('a', 'b') for index, reward in enumerate((1, 0), 1)]
+        old = group_accounting(entries, 2, 'question_id')
+        new = group_accounting(entries, 2, 'canonical_question_id')
+        self.assertEqual(old['fully_scored_mixed_groups'], 2)
+        self.assertEqual(new['group_status_counts'], {'alias_exposure_overflow': 1})
+        self.assertEqual(new['fully_scored_mixed_groups'], 0)
+        self.assertEqual(old['totals'], new['totals'])
+        partial = [entries[0], {**entries[2], 'reward': 0}]
+        merged = group_accounting(partial, 2, 'canonical_question_id')
+        self.assertEqual(merged['group_status_counts'], {'alias_exposure': 1})
+        self.assertEqual(merged['fully_scored_mixed_groups'], 0)
+        self.assertEqual(merged['observed_mixed_scored_subsets'], 1)
+        repeated = [entries[0], {**entries[1], 'attempt': 1}]
+        self.assertEqual(group_accounting(repeated, 2, 'question_id')['group_status_counts'],
+                         {'invalid_attempt_sequence': 1})
+        with RolloutStore(self.db, {**contract(attempts=1), 'question_identity': IDENTITY_VERSION}) as store:
+            collect([a, b], store, lambda q, *_: sample(q, [1, 3], '3'))
+            self.assertEqual(list(store.rows())[0][0], canonical_question_id(a))
+            self.assertEqual(len(list(store.rows())), 1)
+
+    def test_solo_pool_selects_canonical_identity_before_limiting_while_legacy_remains_replayable(self):
+        from sta324 import sc_arch_data
+
+        first = {'id': 'a', 'question': 'How many square tiles fit?', 'answer': '11',
+                 'source_doc_id': 'doc', 'cluster_id': 'cluster'}
+        alias = {**first, 'id': 'b', 'question': first['question'] + '\nOptions:\nA. 6\nB. 11'}
+        second = {**first, 'id': 'c', 'question': 'How many round tiles fit?', 'answer': '13'}
+        with patch.object(sc_arch_data, '_solo', return_value=({'D1': [first, alias, second]}, {'ready': True})):
+            old, legacy = sc_arch_data.load_solo_pool(None, None, limit=3, expected_manifest_sha256='fixture')
+            now, canonical = sc_arch_data.load_solo_pool(None, None, limit=2, expected_manifest_sha256='fixture',
+                                                         canonical=True)
+            self.assertEqual({row['id'] for row in old}, {'a', 'b', 'c'})
+            self.assertNotIn('question_identity', legacy)
+            self.assertEqual({row['id'] for row in now}, {'a', 'c'})
+            self.assertEqual(canonical['question_identity'], IDENTITY_VERSION)
+            with self.assertRaisesRegex(ValueError, 'wrong number'):
+                sc_arch_data.load_solo_pool(None, None, limit=3, expected_manifest_sha256='fixture', canonical=True)
+
     def test_online_hook_authorizes_each_trajectory_once_and_refuses_foreign_prompt(self):
         with RolloutStore(self.db, contract(attempts=2, budget=8)) as store:
             trajectory = iter([([1, 3], RIGHT), ([1, 5], WRONG)])
@@ -215,14 +365,31 @@ class RolloutLedgerTest(unittest.TestCase):
                                min_mixed_groups=1)
         report = {"sampling": {"seed": 42, "attempts_per_question": 4, "max_tokens": 128,
                                "temperature": 0.7, "top_p": 0.95, "eos_ids": [151643, 151645]},
-                  "mixed_math_groups": 1, "fully_scored_mixed_groups": 0}
+                  "mixed_math_groups": 1, "fully_scored_mixed_groups": 0, 'question_identity': IDENTITY_VERSION}
         with self.assertRaisesRegex(ValueError, "fully scored"):
             sc_posttrain.verify_grpo_admission(args, report)
         report["fully_scored_mixed_groups"] = 1
         sc_posttrain.verify_grpo_admission(args, report)
+        with self.assertRaisesRegex(ValueError, 'legacy or development'):
+            sc_posttrain.verify_grpo_admission(args, {**report, 'question_identity': 'legacy-row-id'})
         for field, value in (("generations", 2), ("max_tokens", 127), ("temperature", 0.8), ("top_p", 1.0), ("seed", 1)):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "same group size and token cap"):
                 sc_posttrain.verify_grpo_admission(SimpleNamespace(**{**vars(args), field: value}), report)
+
+    def test_grpo_selection_uses_only_bound_mixed_groups_after_update_and_budget_caps(self):
+        old_ids = [text_hash(canonical_question_id(row)) for row in ROWS]
+        report = {'canonical_question_groups': {'groups': [
+            {'identity_sha256': old_ids[0], 'status': 'complete_all_wrong'},
+            {'identity_sha256': old_ids[1], 'status': 'complete_mixed'},
+        ]}}
+        args = SimpleNamespace(max_updates=1, min_mixed_groups=1, generations=4, max_tokens=8, token_budget=32)
+        self.assertEqual(sc_posttrain.select_grpo_questions(args, ROWS, report), ROWS[1:])
+        args.token_budget = 31
+        with self.assertRaisesRegex(ValueError, 'token budget'):
+            sc_posttrain.select_grpo_questions(args, ROWS, report)
+        args.token_budget, args.min_mixed_groups = 32, 2
+        with self.assertRaisesRegex(ValueError, 'minimum number'):
+            sc_posttrain.select_grpo_questions(args, ROWS, report)
 
     def test_online_hook_refuses_whole_partially_unscoreable_group(self):
         with RolloutStore(self.db, contract(attempts=2, budget=8)) as store:

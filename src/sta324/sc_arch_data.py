@@ -115,10 +115,11 @@ def _frozen(root, approval):
     }
 
 
-def _bounded(rows, limit, seed):
+def _bounded(rows, limit, seed, identity=None):
     if type(seed) is not int or type(limit) is not int or not 1 <= limit <= min(_CAP, len(rows)):
         raise ValueError("requested the wrong number of pool rows or an invalid seed")
-    return sorted(rows, key=lambda row: (_fingerprint([seed, row["id"]]), row["id"]))[:limit]
+    keys = [(row['id'] if identity is None else identity(row), row) for row in rows]
+    return [row for _, row in sorted(keys, key=lambda item: (_fingerprint([seed, item[0]]), item[0]))[:limit]]
 
 
 def load_d0_pool(root, approval, *, limit, seed=42):
@@ -335,12 +336,22 @@ def inspect_solo_release(root, approval, *, expected_manifest_sha256=None):
     return receipt
 
 
-def load_solo_pool(root, approval, *, limit, seed=42, expected_manifest_sha256):
+def load_solo_pool(root, approval, *, limit, seed=42, expected_manifest_sha256, canonical=False):
     views, receipt = _solo(root, approval, expected_manifest_sha256)
     if not receipt["ready"]:
         raise ValueError("Solo final data and collator release is not published and pinned")
     # First RLVR pilot uses exact rational gold. Tuple rows remain available to SFT.
     numeric = [row for row in views["D1"] if evaluation._number(row["answer"]) is not None]
+    if canonical:
+        from .sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives
+
+        independent = canonical_representatives(numeric, evaluation._number)
+        chosen = _bounded(independent, limit, seed, canonical_question_id)
+        return chosen, {**receipt, 'usage': 'training', 'variant': 'paired-numeric-only', 'seed': seed,
+                        'eligible_numeric_rows': len(numeric), 'canonical_eligible_rows': len(independent),
+                        'rows': len(chosen), 'question_identity': IDENTITY_VERSION,
+                        'ordered_canonical_question_ids_sha256': _fingerprint([canonical_question_id(row) for row in chosen]),
+                        'ordered_pool_sha256': _fingerprint(chosen)}
     chosen = _bounded(numeric, limit, seed)
     return chosen, {**receipt, "usage": "training", "variant": "paired-numeric-only", "seed": seed,
                     "eligible_numeric_rows": len(numeric), "rows": len(chosen),
