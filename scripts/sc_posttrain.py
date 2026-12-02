@@ -1,11 +1,16 @@
 """Collect, audit and train from private STA324 course training pools."""
 
 import argparse
+import ast
+from collections import Counter, defaultdict
+from fractions import Fraction
 from importlib.metadata import version
+import hashlib
 import json
 import logging
 import math
 import os
+import operator
 from pathlib import Path
 import re
 import sqlite3
@@ -19,12 +24,71 @@ from sc_train import (BASE_ID, BASE_WEIGHTS_SHA256, MODEL_NAME, encode_row, fing
                       read_object, sha, train_model, verify_base)
 from sta324.sc_arch_rollouts import (MAX_UPDATES, Generated, RolloutStore, audit, bounded_training_plan, canonical_answer,
                                     collect, completion_record, digest, generation_record, offline_reward, question_key,
-                                    reviewed_training_rows, settings, text_hash)
+                                    reviewed_training_rows, settings, terminal_box, text_hash)
 from sta324.sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives
 
 
 LORA = {"target_modules": "all-linear", "r": 32, "lora_alpha": 64, "lora_dropout": 0.05}
 TRL_VERSION = "1.18.0"
+SOURCE_REVIEW_POLICY = 'source-derived-exact-rationale-v1'
+INDEPENDENT_REVIEW_POLICY = 'source-and-completion-independent-arithmetic-v1'
+MAX_SOURCE_RFT_UPDATES = 128
+ACTUAL_POOL_SCOPE = 'AUDITED_SOURCE_ATTESTED_TRAIN_ONLY'
+
+
+def bound_jsonl(root, name, descriptor):
+    raw = (root / name).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != descriptor['sha256']:
+        raise ValueError(f'{name} differs from its frozen manifest')
+    rows = [sc_train.json_object(line) for line in raw.decode('utf-8-sig').splitlines()]
+    if len(rows) != descriptor['rows'] or not rows:
+        raise ValueError(f'{name} differs from its frozen row count')
+    return rows
+
+
+def actual_pool(args):
+    path = args.prepared / 'manifest.json'
+    pinned = sha(path)
+    if not args.pool_manifest_sha256 or pinned != args.pool_manifest_sha256:
+        raise ValueError('verified actual-learning pool requires its externally pinned private manifest SHA-256')
+    manifest = read_object(path)
+    approval = read_object(args.approval)
+    protected = manifest['exclusion']
+    if (manifest['schema_version'] != 1 or manifest['status'] != ACTUAL_POOL_SCOPE
+            or approval['status'] != 'COURSE_SOURCE_VERIFIED' or manifest['archive_sha256'] != approval['archive_sha256']
+            or manifest['approval_sha256'] != sha(args.approval)
+            or protected['ordinary_dev_excluded'] is not True or protected['source_families_disjoint'] is not True
+            or not sc_train.verified_hash(protected['protected_manifest_sha256'])
+            or not sc_train.verified_hash(manifest['source_release_sha256'])):
+        raise ValueError('actual-learning training pool lacks certified source or frozen holdout exclusion')
+    rows = bound_jsonl(args.prepared, 'pool.jsonl', manifest['files']['pool.jsonl'])
+    required = {'id', 'question', 'answer', 'source_doc_id', 'cluster_id'}
+    for row in rows:
+        if (not required <= set(row) <= required | {'family', 'answer_unit'}
+                or not all(isinstance(value, str) and value.strip() for value in row.values())
+                or sc_train.SPECIAL.search(row['question']) or not sc_train.verified_hash(row['cluster_id'])
+                or canonical_answer(row['answer']) is None or canonical_answer(row['answer'])[0] != 'numeric'):
+            raise ValueError('actual-learning pool contains an invalid question or scalar reference')
+    if len({row['id'] for row in rows}) != len(rows):
+        raise ValueError('actual-learning pool contains duplicate row identities')
+    unique = canonical_representatives(rows, canonical_answer)
+    if not 1 <= args.questions <= len(unique):
+        raise ValueError('requested cohort exceeds the number of verified canonical questions')
+    # Round-robin source documents after deterministic ranking, preserving diversity if work is interrupted.
+    docs = defaultdict(list)
+    for row in sorted(unique, key=lambda row: digest([args.seed, canonical_question_id(row)])):
+        docs[row['source_doc_id']].append(row)
+    cohort = [group[index] for index in range(max(map(len, docs.values()))) for group in docs.values() if index < len(group)]
+    cohort = cohort[:args.questions]
+    receipt = {'source_kind': 'actual-learning', 'usage': 'training', 'scope': 'COURSE_SOURCE_VERIFIED',
+               'status': ACTUAL_POOL_SCOPE, 'prepared_manifest_sha256': pinned,
+               'archive_sha256': manifest['archive_sha256'], 'source_release_sha256': manifest['source_release_sha256'],
+               'approval_sha256': manifest['approval_sha256'], 'exclusion': protected,
+               'question_identity': IDENTITY_VERSION, 'rows': len(cohort), 'canonical_eligible_rows': len(unique),
+               'source_docs_in_cohort': len({row['source_doc_id'] for row in cohort}),
+               'source_families_in_cohort': len({row.get('family') for row in cohort if row.get('family')}),
+               'ordered_pool_sha256': digest(cohort), 'seed': args.seed}
+    return cohort, receipt
 
 
 def pool(args):
@@ -32,9 +96,11 @@ def pool(args):
 
     if args.source == "d0":
         return sc_arch_data.load_d0_pool(args.prepared, args.approval, limit=args.questions, seed=args.seed)
+    if args.source == 'actual-learning':
+        return actual_pool(args)
     if not args.pool_manifest_sha256:
         raise ValueError("a finalized Solo pool requires its externally reviewed manifest SHA-256")
-    ledger = (args.output if args.action == 'collect' else args.rollouts) / 'rollouts.sqlite3'
+    ledger = (args.output if args.action in {'collect', 'greedy'} else args.rollouts) / 'rollouts.sqlite3'
     canonical = not ledger.is_file() or ledger_contract(ledger)['schema_version'] == 3
     return sc_arch_data.load_solo_pool(args.prepared, args.approval, limit=args.questions, seed=args.seed,
                                       expected_manifest_sha256=args.pool_manifest_sha256, canonical=canonical)
@@ -164,10 +230,11 @@ def model_sampler(model, tokenizer, eos, sampler, torch, device):
         if len(prompt) + max_tokens > model.config.max_position_embeddings:
             raise ValueError("prompt and requested completion exceed model context")
         ids = torch.tensor([prompt], device=device)
-        config = GenerationConfig(max_new_tokens=max_tokens, do_sample=True, num_beams=1, num_return_sequences=1,
-                                  temperature=sampler["temperature"], top_p=sampler["top_p"], top_k=0,
+        sampled = not sampler.get('greedy', False)
+        decoding = {'temperature': sampler['temperature'], 'top_p': sampler['top_p'], 'top_k': 0} if sampled else {}
+        config = GenerationConfig(max_new_tokens=max_tokens, do_sample=sampled, num_beams=1, num_return_sequences=1,
                                   eos_token_id=eos, pad_token_id=tokenizer.pad_token_id,
-                                  min_new_tokens=0, use_cache=True)
+                                  min_new_tokens=0, use_cache=True, **decoding)
         original_training = model.training
         original_generation_config = model.generation_config
         base_model = model.get_base_model() if hasattr(model, "peft_config") else model
@@ -200,6 +267,11 @@ def collect_run(args, rows, source, model_dir, template, parent):
 
     delivery = settings(seed=args.seed, attempts=args.attempts, max_tokens=args.max_tokens,
                         token_budget=args.token_budget, temperature=args.temperature, top_p=args.top_p)
+    greedy = args.action == 'greedy'
+    if greedy and args.attempts != 1:
+        raise ValueError('greedy comparison generates one completion per canonical question')
+    if greedy:
+        delivery['greedy'] = True
     device = cuda_device(torch)
     tokenizer, eos = local_tokenizer(model_dir, template)
     contract = {**delivery, "kind": "offline-rollouts", "schema_version": 2, "source": source,
@@ -208,6 +280,8 @@ def collect_run(args, rows, source, model_dir, template, parent):
                 "generation_api": "transformers-v5-explicit-config", "use_checkpoint_generation_defaults": False}
     if source.get('question_identity') == IDENTITY_VERSION:
         contract.update(schema_version=3, question_identity=IDENTITY_VERSION)
+    if greedy:
+        contract['kind'] = 'offline-greedy'
     if args.output.exists() and not (args.output / "rollouts.sqlite3").is_file():
         raise ValueError("choose a new output directory or resume an existing rollout ledger")
     args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -228,9 +302,12 @@ def collect_run(args, rows, source, model_dir, template, parent):
         audit(rows, store, verify_raw=verify_raw)
         collect(rows, store, generate)
         report, _ = audit(rows, store, verify_raw=verify_raw)
-    return {"status": "TRAIN_ROLLOUT_DIAGNOSTIC", "source": source["source_kind"],
+    decision = report['outcomes']
+    comparison = {'correct': sum(decision.get(key, 0) for key in ('correct','correct_literal_none','correct_explicit_underdetermination')),
+                  'denominator': len(rows)} if greedy else {}
+    return {"status": "GREEDY_TRAIN_POOL_METRIC" if greedy else "TRAIN_ROLLOUT_DIAGNOSTIC", "source": source["source_kind"],
             "generation_api": contract["generation_api"], "transformers": contract["transformers"],
-            "checkpoint": parent["kind"], **report}
+            "checkpoint": parent["kind"], **comparison, **report}
 
 
 def ledger_contract(path):
@@ -259,7 +336,8 @@ def offline(args, rows, source, parent, model_dir, template):
         raise ValueError("rollout EOS configuration differs from the verified tokenizer")
     ledger_hash = sha(path)
     reward_rows = []
-    export_attempt = reward_rows.append if getattr(args, "reward_ledger", None) is not None else None
+    want_attempts = getattr(args, 'reward_ledger', None) is not None or getattr(args, 'independent_review', None) is not None
+    export_attempt = reward_rows.append if want_attempts else None
     with RolloutStore(path, contract, readonly=True) as store:
         report, reviewable = audit(rows, store, verify_raw=raw_verifier(tokenizer, eos), on_reward=export_attempt,
                                    render_missing=lambda question: render_prompt(tokenizer, question))
@@ -444,6 +522,342 @@ def supervised_continuation(args, rows, parent, model_dir, template, reviewable)
             "export": export_candidate(args.output, model, tokenizer, template, eos, probe_question, torch, before)}
 
 
+_OPERATIONS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+_NUMBER_EXPR = r'[+\-]?(?:\d+(?:\.\d+)?|\.\d+|\()(?:(?:[\d.()+*/^\-]|[ \t])*)'
+_EQUATION = re.compile(rf'(?<![A-Za-z0-9.])({_NUMBER_EXPR}(?:\s*=\s*{_NUMBER_EXPR})+)', re.ASCII)
+
+
+def arithmetic_tree(text):
+    """Use a bounded expression grammar and exact rational arithmetic. Never execute source text."""
+    rendered = text.strip().replace('^', '**')
+    if len(rendered) > 160:
+        raise ValueError('arithmetic expression exceeds audit limit')
+    tree = ast.parse(rendered, mode='eval').body
+
+    def decode(node, depth):
+        if depth > 12:
+            raise ValueError('arithmetic expression nesting exceeds audit limit')
+        if isinstance(node, ast.Constant) and type(node.value) in {int, float}:
+            value = Fraction(ast.get_source_segment(rendered, node))
+            return (value, ('value', value), ())
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            value, signature, children = decode(node.operand, depth + 1)
+            if isinstance(node.op, ast.UAdd):
+                return value, signature, children
+            return (-value, ('value', -value), ()) if signature[0] == 'value' else (-value, ('neg', signature), ())
+        if not isinstance(node, ast.BinOp):
+            raise ValueError('unsupported arithmetic operation')
+        left, right = decode(node.left, depth + 1), decode(node.right, depth + 1)
+        op = type(node.op)
+        if op is ast.Pow and right[0].denominator == 1 and 0 <= right[0] <= 12:
+            value = left[0] ** int(right[0])
+        elif op in _OPERATIONS:
+            value = _OPERATIONS[op](left[0], right[0])
+        else:
+            raise ValueError('unsupported arithmetic operation')
+        if max(value.numerator.bit_length(), value.denominator.bit_length()) > 256:
+            raise ValueError('arithmetic expression exceeds audit precision limit')
+        children = (left, right)
+        keys = [left[1], right[1]]
+        if op in {ast.Add, ast.Mult}:
+            keys.sort(key=repr)
+        return value, (op.__name__, *keys), children
+
+    return decode(tree, 0)
+
+
+def normalized_equations(text):
+    value = text.translate(str.maketrans({'×':'*','÷':'/','−':'-','²':'^2','³':'^3'}))
+    value = re.sub(r'\\[()\[\]]|\\(?:left|right)\b', '', value)
+    value = re.sub(r'\\(?:frac|dfrac|tfrac)\s*\{([+-]?\d+(?:\.\d+)?)\}\s*\{([+-]?\d+(?:\.\d+)?)\}',
+                   r'(\1/\2)', value)
+    value = re.sub(r'\\(?:times|cdot|div)', lambda match: '/' if match[0] == r'\div' else '*', value)
+    value = re.sub(r'(?<=\d),(?=\d{3}\b)', '', value)
+    for word, symbol in (('plus','+'),('minus','-'),('times','*'),('divided by','/'),('equals','=')):
+        value = re.sub(rf'(?<=\d)\s+{word}\s+(?=[+\-]?\d)', symbol, value, flags=re.IGNORECASE)
+    return value, [match[1].split('=') for match in _EQUATION.finditer(value)]
+
+
+def certify_rationale(completion, witness, expected):
+    expr = arithmetic_tree(witness)
+    if expr[0] != expected or not expr[2]:
+        return 'source_expression_not_verifiable', []
+    raw, equations = normalized_equations(completion)
+    if not equations or sum(len(chain)-1 for chain in equations) != raw.count('='):
+        return 'missing_or_unparsed_asserted_equations', []
+    proved = set()
+
+    def variants(tree):
+        value, signature, children = tree
+        if not children:
+            return {signature}
+        left, right = children
+        alternatives = {signature}
+        for lhs in variants(left):
+            for rhs in variants(right):
+                keys = [lhs, rhs]
+                if signature[0] in {'Add','Mult'}:
+                    keys.sort(key=repr)
+                alternatives.add((signature[0], *keys))
+                if len(alternatives) >= 32:
+                    break
+            if len(alternatives) >= 32:
+                break
+        if signature in proved:
+            alternatives.add(('value', value))
+        return alternatives
+
+    def attest(tree, signature, value):
+        for child in tree[2]:
+            attest(child, signature, value)
+        if tree[2] and signature[0] != 'value' and tree[0] == value and signature in variants(tree):
+            proved.add(tree[1])
+
+    equations_checked = []
+    for chain in equations:
+        terms = [arithmetic_tree(part.rstrip(' .')) for part in chain]
+        if any(term[0] != terms[0][0] for term in terms[1:]):
+            return 'false_displayed_equality', equations_checked
+        for term in terms:
+            attest(expr, term[1], term[0])
+        equations_checked.append({'equation_sha256': text_hash('='.join(chain)), 'value': str(terms[0][0])})
+    return ('source_arithmetic_attested' if expr[1] in proved else 'no_source_bound_root_equation'), equations_checked
+
+
+def pinned_review_file(path_and_hash):
+    path, expected_hash = path_and_hash
+    raw = Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_hash:
+        raise ValueError('independent RFT audit file differs from its pinned SHA-256')
+    return raw
+
+
+def source_unit_after_box(completion, question, expected):
+    """RFT-only: accept a single terminal box followed by the unit requested explicitly."""
+    if completion.count(r'\boxed') != 1:
+        return False
+    line = completion.rstrip().splitlines()[-1]
+    suffix = re.search(r'\s*(?:\\[)\]]|[$*])*\s+(?P<unit>[A-Za-z]+)\s*[.!。]?\s*$', line)
+    if suffix is None:
+        return False
+    unit = re.escape(suffix['unit'])
+    if not re.search(rf'\bhow many\s+{unit}\b[^?]*\?\s*$', question, re.IGNORECASE):
+        return False
+    boxed, value, _, problem = terminal_box(line[:suffix.start()])
+    return boxed and problem is None and canonical_answer(value) == expected
+
+
+def source_scoped_box_final(completion, declaration, expected):
+    """Recheck a separately reviewed scoped answer with a single explicit terminal box."""
+    if completion.count(r'\boxed') != 1 or len((declaration or {}).get('candidates', ())) != 1:
+        return False
+    heads = list(re.finditer(r'\b(?:(?P<scope>final|correct)\s+)?answer\s*(?:is\b|[:=])',
+                            completion, re.IGNORECASE))
+    if len(heads) != 1 or (heads[0]['scope'] or '').casefold() != 'final':
+        return False
+    remainder = completion[heads[0].end():].lstrip(' :\t\r\n')
+    boxed, value, prefix, problem = terminal_box(remainder)
+    return boxed and problem is None and not prefix.strip() and canonical_answer(value) == expected
+
+
+def independent_rationale_review(args, bound_rows, reward_rows, selections):
+    by_id, witnesses, derivation_hash = bound_rows
+    accepted, used, decisions = selections
+    accepted = list(accepted)
+    decisions = list(decisions)
+    used = set(used)
+    approval_file = pinned_review_file(args.independent_review)
+    proof_file = pinned_review_file(args.independent_proofs)
+    proofs = {hashlib.sha256(line).hexdigest(): sc_train.json_object(line.decode('utf-8'))
+              for line in proof_file.splitlines()}
+    attempts = {(row['question_id'], row['completion_sha256'], row['attempt']): row for row in reward_rows}
+    ledger_hash = sha(args.rollouts / 'rollouts.sqlite3')
+    candidates = []
+    seen = set()
+    for line in approval_file.decode('utf-8-sig').splitlines():
+        approval = sc_train.json_object(line)
+        qid = approval['question_id']
+        row, witness = by_id[qid], witnesses[qid]
+        canonical = canonical_question_id(row)
+        proof = proofs[approval['proof_sha256']]
+        key = (qid, approval['completion_sha256'], proof['attempt'])
+        sample = attempts[key]
+        expected = canonical_answer(row['answer'])
+        match = {'question_id': qid, 'canonical_question_id': canonical, 'completion_sha256': key[1],
+                 'source_doc_id': row['source_doc_id'], 'cluster_id': row['cluster_id'],
+                 'question_sha256': text_hash(row['question']), 'ledger_sha256': ledger_hash,
+                 'derivations_sha256': derivation_hash, 'reviewer_kind': 'independent_arithmetic_agent',
+                 'decision': 'approve', 'opinion': 'source_and_completion_verified'}
+        if (key in seen or any(approval.get(field) != value for field, value in match.items())
+                or approval['human_review'] is not False or approval['tool_or_code'] is not False
+                or any(approval[field] is not True for field in ('full_reasoning','unique_final','natural_eos'))
+                or not isinstance(approval['reviewer'], str) or not approval['reviewer'].strip()
+                or any(proof[field] != match[field] for field in ('question_id', 'canonical_question_id','completion_sha256'))
+                or not isinstance(proof['independent_mathematical_proof'], str)
+                or not proof['independent_mathematical_proof'].strip()
+                or proof['raw_sha256'] != sample['raw_completion_sha256']
+                or any(witness[field] != match[field] for field in ('question_sha256','source_doc_id','cluster_id'))
+                or expected is None or expected[0] != 'numeric' or canonical_answer(witness['answer']) != expected
+                or arithmetic_tree(witness['expression'])[0] != expected[1]):
+            raise ValueError('independent RFT audit does not bind to a unique exact source and raw rollout')
+        seen.add(key)
+        outcome = sample['reward_outcome']
+        if sample['generation_state'] != 'complete' or sample['finish_reason'] != 'eos':
+            reason = 'independent_not_natural_eos'
+        elif '\x60\x60\x60' in sample['completion'] or '<tool_call>' in sample['completion']:
+            reason = 'independent_tool_or_code'
+        elif sample['reward'] == 1 and sample['review_status'] == 'pending':
+            reason = 'independent_v6_positive'
+        elif (sample['reward'] is None and outcome == 'trailing_text_after_box'
+              and source_unit_after_box(sample['completion'], row['question'], expected)):
+            reason = 'independent_exact_requested_unit'
+        elif (sample['reward'] is None and outcome == 'conflicting_finals'
+              and source_scoped_box_final(sample['completion'], sample['answer_declaration'], expected)):
+            reason = 'independent_exact_scoped_final'
+        else:
+            reason = 'independent_conflict_or_unresolved'
+        decision = {**approval, 'decision': reason, 'offline_reward': sample['reward'],
+                    'offline_reward_outcome': outcome, 'offline_reward_policy': sample['offline_scorer'],
+                    'policy': INDEPENDENT_REVIEW_POLICY}
+        candidates.append((reason, row, sample, decision))
+
+    priority = {'independent_v6_positive': 0, 'independent_exact_requested_unit': 1,
+                'independent_exact_scoped_final': 1}
+    candidates.sort(key=lambda item: (priority.get(item[0], 2), item[2]['completion_tokens'] or 0, item[1]['id']))
+    for reason, row, sample, decision in candidates:
+        canonical = decision['canonical_question_id']
+        if reason in priority:
+            if canonical in used:
+                decision['decision'] = 'canonical_question_already_selected'
+            else:
+                used.add(canonical)
+                accepted.append({**row, 'id': f"{row['id']}:{sample['completion_sha256']}",
+                                 'completion': sample['completion']})
+        decisions.append(decision)
+    return accepted, decisions, {'independent_policy': INDEPENDENT_REVIEW_POLICY,
+                                'independent_approvals_sha256': args.independent_review[1],
+                                'independent_proofs_sha256': args.independent_proofs[1]}
+
+
+def source_rationale_review(args, rows, reviewable, *, evidence_path=None, reward_rows=()):
+    manifest_path = args.prepared / 'manifest.json'
+    manifest = read_object(manifest_path)
+    descriptor = manifest['files'].get('derivations.jsonl')
+    if not descriptor or sha(manifest_path) != args.pool_manifest_sha256:
+        raise ValueError('source-arithmetic RFT requires the same pinned derivation evidence')
+    witnesses = bound_jsonl(args.prepared, 'derivations.jsonl', descriptor)
+    by_id = {row['id']: row for row in rows}
+    witness_ids = {row['id']: row for row in witnesses}
+    if len(witness_ids) != len(witnesses):
+        raise ValueError('source derivations have duplicate row identity')
+    accepted, used, decisions = [], set(), []
+    for (qid, completion_hash), (record, _) in sorted(reviewable.items()):
+        row, witness = by_id[qid], witness_ids.get(qid)
+        canonical = canonical_question_id(row)
+        expected = canonical_answer(row['answer'])[1]
+        checked = []
+        if not witness:
+            reason = 'missing_source_witness'
+        elif (witness['question_sha256'] != text_hash(row['question']) or witness['source_doc_id'] != row['source_doc_id']
+              or witness['cluster_id'] != row['cluster_id'] or canonical_answer(witness['answer']) != canonical_answer(row['answer'])):
+            raise ValueError('source derivation does not bind to its verified question and mathematical reference')
+        else:
+            try:
+                reason, checked = certify_rationale(record['text'], witness['expression'], expected)
+            except (ArithmeticError, ValueError, SyntaxError):
+                reason = 'unparseable_or_unsupported_arithmetic'
+        if reason == 'source_arithmetic_attested' and canonical in used:
+            reason = 'canonical_question_already_selected'
+        if reason == 'source_arithmetic_attested':
+            used.add(canonical)
+            fields = ('id','source_doc_id','cluster_id','question','answer')
+            accepted.append({**{field: row[field] for field in fields}, 'id': f'{qid}:{completion_hash}',
+                             'completion': record['text']})
+        decisions.append({'question_id': qid, 'canonical_question_id': canonical, 'completion_sha256': completion_hash,
+                          'question_sha256': text_hash(row['question']), 'source_doc_id': row['source_doc_id'],
+                          'reviewer_kind': 'deterministic_source_arithmetic_checker', 'human_review': False,
+                          'policy': SOURCE_REVIEW_POLICY, 'decision': reason, 'checked_equations': checked})
+    if getattr(args, 'independent_review', None) is not None:
+        accepted, decisions, external = independent_rationale_review(
+            args, (by_id, witness_ids, descriptor['sha256']), reward_rows, (accepted, used, decisions))
+    else:
+        external = {}
+    if evidence_path is not None:
+        with evidence_path.open('x', encoding='utf-8', newline='\n') as stream:
+            for row in decisions:
+                stream.write(json.dumps(row, ensure_ascii=True) + '\n')
+    return accepted, {'policy': SOURCE_REVIEW_POLICY, 'human_review': False, 'accepted_rows': len(accepted), **external,
+                      'candidate_rows_with_reasoning': len(decisions), 'decisions': dict(Counter(row['decision'] for row in decisions)),
+                      'derivations_sha256': descriptor['sha256'], 'review_sha256': sha(evidence_path) if evidence_path else None}
+
+
+def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
+    if args.checkpoint_kind != 'base' or args.source != 'actual-learning' or not 1 <= args.rft_epochs <= 2:
+        raise ValueError('source-arithmetic RFT requires original Base and one or two passes on the verified train-only pool')
+    kept, preview = source_rationale_review(args, rows, reviewable, reward_rows=reward_rows)
+    if not kept:
+        raise ValueError('no source-attested natural-EOS rationale survived the RFT review')
+    torch, device, model, tokenizer, eos, targets = open_training_checkpoint(args, model_dir, template)
+    examples, used, excluded = [], [], 0
+    for row in kept:
+        try:
+            encoded = encode_row(row, tokenizer, tokenizer.chat_template)
+        except ValueError:
+            excluded += 1
+            continue
+        if len(encoded.input_ids) > min(model.config.max_position_embeddings, 2048):
+            excluded += 1
+            continue
+        examples.append(encoded)
+        used.append(row)
+    chosen, tokens = [], 0
+    for index in list(range(len(examples))) * args.rft_epochs:
+        length = examples[index].assistant_tokens
+        if len(chosen) >= args.max_updates * 4 or tokens + length > args.training_token_budget:
+            break
+        tokens += length
+        chosen.append(index)
+    steps = [[[index] for index in chosen[position:position + 4]] for position in range(0, len(chosen), 4)]
+    if not steps:
+        raise ValueError('no reviewed rationale fits the tokenizer or supervised-token budget')
+    probe_question = used[chosen[0]]['question']
+    before = fingerprint(torch, model, prompt_tokens(tokenizer, probe_question)[:24])
+    args.output.mkdir(mode=0o700, parents=True)
+    frozen, review = source_rationale_review(args, rows, reviewable, evidence_path=args.output / 'source-review.jsonl',
+                                            reward_rows=reward_rows)
+    if frozen != kept or preview['derivations_sha256'] != review['derivations_sha256']:
+        raise ValueError('source review changed before the first update')
+    training = train_model(torch, model, examples, steps, tokenizer,
+                           {'warmup_fraction': 0.03, 'weight_decay': 0.01, 'max_grad_norm': 1.0,
+                            'gradient_checkpointing': True}, args.learning_rate, device, 'bf16')
+    if training['assistant_loss_tokens'] != tokens or training['optimizer_steps'] != len(steps):
+        raise ValueError('actual RFT differs from the frozen source-reviewed training plan')
+    return {'loss_type': 'causal_lm_token_mean', 'training': training, 'rationale_review': review,
+            'encoding_exclusions': excluded, 'planned_passes': args.rft_epochs, 'supervised_token_cap': args.training_token_budget,
+            'actual_exposures': len(chosen), 'unique_reviewed_traces_exposed': len(set(chosen)),
+            'training_examples_sha256': digest([used[index]['id'] for index in chosen]), 'lora': LORA, 'lora_targets': targets,
+            'export': export_candidate(args.output, model, tokenizer, template, eos, probe_question, torch, before)}
+
+
+def runtime_git_identity():
+    try:
+        identity = sc_train.git_identity()
+    except OSError:
+        identity = {'commit': None, 'branch': None, 'dirty': None}
+    declared = os.environ.get('STA324_RUNTIME_SOURCE_COMMIT', '')
+    if not identity.get('commit') and re.fullmatch(r'[a-f0-9]{40}', declared):
+        identity = {'commit': declared, 'branch': None, 'dirty': True, 'transport': 'verified_source_archive_with_runner_overlay'}
+    return identity
+
+
+class OnlineGroupRejected(ValueError):
+    pass
+
+
+class OnlineGroupsExhausted(ValueError):
+    pass
+
+
 def grpo_rollout_hook(rows, store, make_generate, encode_prompt, eos, args):
     by_question = {row["question"]: row for row in rows}
     if len(by_question) != len(rows):
@@ -459,6 +873,7 @@ def grpo_rollout_hook(rows, store, make_generate, encode_prompt, eos, args):
         generate = make_generate(trainer)
         ids = []
         unscorable = 0
+        rewards = []
         for index in range(1, args.generations + 1):
             status, seed = store.reserve(key, index)
             if status != "reserved":
@@ -472,11 +887,14 @@ def grpo_rollout_hook(rows, store, make_generate, encode_prompt, eos, args):
             store.settle(key, index, record)
             reward = offline_reward(row, record)
             unscorable += reward.value is None
+            rewards.append(reward.value)
             ids.append(sample.ids)
             if sample.prompt_ids != encode_prompt(row["question"]):
                 raise ValueError("online rollout tokenized an inconsistent question prompt")
         if unscorable:
-            raise ValueError(f"GRPO stopped before the group optimizer step: {unscorable} unscoreable completion(s)")
+            raise OnlineGroupRejected(f"GRPO stopped before the group optimizer step: {unscorable} unscoreable completion(s)")
+        if getattr(args, 'require_online_mixed', False) and set(rewards) != {0, 1}:
+            raise OnlineGroupRejected('online rewards were constant; group skipped before optimizer step')
         return {"prompt_ids": [encode_prompt(row["question"])] * len(ids), "completion_ids": ids, "logprobs": None}
 
     return generate_group
@@ -498,13 +916,20 @@ def verify_grpo_admission(args, report):
         raise ValueError("GRPO requires at least one fully scored offline group with mixed mathematical rewards")
 
 
-def select_grpo_questions(args, rows, report):
+def fully_scored_mixed_questions(rows, report):
     verified_mixed = {group['identity_sha256'] for group in report['canonical_question_groups']['groups']
                       if group['status'] == 'complete_mixed'}
     available = [row for row in canonical_representatives(rows, canonical_answer)
                  if text_hash(canonical_question_id(row)) in verified_mixed]
+    if len(available) != len(verified_mixed):
+        raise ValueError('verified mixed groups could not be bound to the exact source pool')
+    return available
+
+
+def select_grpo_questions(args, rows, report):
+    available = fully_scored_mixed_questions(rows, report)
     selected = available[:args.max_updates]
-    if len(available) != len(verified_mixed) or len(selected) < args.min_mixed_groups:
+    if len(selected) < args.min_mixed_groups:
         raise ValueError('the selected optimizer plan lacks the minimum number of bound, complete mixed groups')
     if len(selected) * args.generations * args.max_tokens > args.token_budget:
         raise ValueError('GRPO token budget must cover the selected update plan at its maximum length')
@@ -517,28 +942,39 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
     verify_grpo_admission(args, offline_report)
     selected = select_grpo_questions(args, rows, offline_report)
     max_steps = len(selected)
+    online_rows = selected
+    args.require_online_mixed = args.source == 'actual-learning'
+    if args.require_online_mixed:
+        if args.checkpoint_kind != 'base' or args.generations != 4 or args.max_tokens != 512 or args.learning_rate != 1e-6:
+            raise ValueError('actual G1 requires original Base, G=4, cap=512 and lr=1e-6')
+        if not 0 <= args.online_spares <= MAX_UPDATES:
+            raise ValueError('invalid online spare-group limit')
+        allowed = min(max_steps + args.online_spares, args.token_budget // (args.generations * args.max_tokens))
+        online_rows = fully_scored_mixed_questions(rows, offline_report)[:allowed]
     budget = settings(seed=args.seed, attempts=args.generations, max_tokens=args.max_tokens,
                       token_budget=args.token_budget, temperature=args.temperature, top_p=args.top_p)
     try:
         actual_trl = version("trl")
         from datasets import Dataset
         from trl import GRPOConfig, GRPOTrainer
+        from transformers import TrainerCallback
     except ImportError as error:
         raise ValueError("GRPO requires the course environment's TRL and datasets packages") from error
     if actual_trl != TRL_VERSION:
         raise ValueError(f"GRPO budget and reward hooks are verified for TRL {TRL_VERSION}; found {actual_trl}")
     torch, device, model, tokenizer, eos, targets = open_training_checkpoint(args, model_dir, template)
     tokenizer.padding_side = "left"
-    if any(len(prompt_tokens(tokenizer, row["question"])) + args.max_tokens > 2048 for row in selected):
+    if any(len(prompt_tokens(tokenizer, row["question"])) + args.max_tokens > 2048 for row in online_rows):
         raise ValueError("GRPO pilot prompt plus completion budget exceeds 2048 tokens")
     before = fingerprint(torch, model, prompt_tokens(tokenizer, selected[0]["question"])[:24])
     model.train()
     args.output.mkdir(mode=0o700, parents=True)
-    lookup = {row["question"]: row for row in selected}
+    lookup = {row["question"]: row for row in online_rows}
     contract = {**budget, "source": source, "checkpoint": parent, "eos_ids": eos, "kind": "grpo-online",
                 "loss_type": args.loss_type, "trl": actual_trl, "planned_updates": max_steps,
                 'question_identity': IDENTITY_VERSION,
-                "selected_ids_sha256": digest([canonical_question_id(row) for row in selected])}
+                'available_online_groups': len(online_rows),
+                "selected_ids_sha256": digest([canonical_question_id(row) for row in online_rows])}
     dataset = Dataset.from_list([{"prompt": row["question"]} for row in selected])
 
     def strict_math_reward(prompts, completion_ids, **unused):
@@ -563,9 +999,50 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
                         max_grad_norm=1.0, bf16=True, gradient_checkpointing=True,
                         gradient_checkpointing_kwargs={"use_reentrant": False}, remove_unused_columns=False,
                         eval_strategy="no", save_strategy="no", report_to="none", disable_tqdm=True,
-                        push_to_hub=False, log_completions=False, seed=args.seed)
+                        push_to_hub=False, log_completions=False, seed=args.seed,
+                        logging_strategy='steps', logging_steps=1)
+    telemetry = args.output / 'online-diagnostics.jsonl'
+
+    def event(data):
+        with telemetry.open('a', encoding='utf-8', newline='\n') as stream:
+            stream.write(json.dumps(data, ensure_ascii=True, allow_nan=False) + '\n')
+
+    class StepTelemetry(TrainerCallback):
+        def on_log(self, _args, state, control, logs=None, **_kwargs):
+            numbers = {key: value for key, value in (logs or {}).items() if type(value) in {int,float}
+                       and math.isfinite(value)}
+            event({'event': 'trainer_metrics', 'optimizer_steps': state.global_step, 'metrics': numbers,
+                   'reference_kl': None, 'reference_kl_status': 'disabled_beta_zero'})
+
+    candidate_order = iter(online_rows)
+
+    class AuditedTrainer(GRPOTrainer):
+        def _generate_and_score_completions(self, inputs):
+            if not args.require_online_mixed:
+                return super()._generate_and_score_completions(inputs)
+            for row in candidate_order:
+                keyed = canonical_question_id(row)
+                try:
+                    result = super()._generate_and_score_completions([{**item, 'prompt': row['question']} for item in inputs])
+                except OnlineGroupRejected as failure:
+                    event({'event': 'skipped_online_group', 'canonical_question_id': keyed,
+                           'optimizer_steps': self.state.global_step, 'reason': str(failure)})
+                    continue
+                advantages = result['advantages'].detach().float().cpu().flatten().tolist()
+                mask = result['completion_mask'].detach().cpu()
+                if (len(advantages) != args.generations or not all(math.isfinite(x) for x in advantages)
+                        or not min(advantages) < 0 < max(advantages) or mask.size(0) != args.generations
+                        or not bool(mask.sum(dim=1).gt(0).all())):
+                    raise ValueError('online complete mixed group failed the advantage or completion-mask check')
+                event({'event': 'admitted_online_group', 'canonical_question_id': keyed,
+                       'optimizer_steps_before': self.state.global_step, 'advantages': advantages,
+                       'active_completion_tokens': mask.sum(dim=1).tolist(), 'padded_completion_width': mask.size(1)})
+                return result
+            raise OnlineGroupsExhausted('bounded pool exhausted before requested effective mixed updates')
+
+    incomplete = None
     with RolloutStore(args.output / "online-rollouts.sqlite3", contract) as store:
-        hook = grpo_rollout_hook(selected, store,
+        hook = grpo_rollout_hook(online_rows, store,
                                  lambda trainer: model_sampler(trainer.accelerator.unwrap_model(trainer.model_wrapped),
                                                                tokenizer, eos, budget, torch, device),
                                  lambda question: prompt_tokens(tokenizer, question), eos, args)
@@ -576,17 +1053,25 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
         # TRL reads the checkpoint property before applying generation_kwargs. Match its loss mask too.
         model.generation_config.eos_token_id = eos
         try:
-            trainer = GRPOTrainer(model=model, processing_class=tokenizer, args=config, train_dataset=dataset,
-                                  reward_funcs=strict_math_reward, rollout_func=hook)
+            trainer = AuditedTrainer(model=model, processing_class=tokenizer, args=config, train_dataset=dataset,
+                                     reward_funcs=strict_math_reward, rollout_func=hook, callbacks=[StepTelemetry()])
             if trainer.accelerator.num_processes != 1 or set(trainer.eos_token_ids) != set(eos):
                 raise ValueError("TRL context does not match the authorized GPU or stop-token contract")
-            result = trainer.train()
+            try:
+                result = trainer.train()
+            except OnlineGroupsExhausted as error:
+                incomplete = {'status': 'INSUFFICIENT_ONLINE_COMPLETE_MIXED_GROUPS', 'optimizer_updates': trainer.state.global_step,
+                              'planned_updates': max_steps, 'reason': str(error)}
         finally:
             model.generation_config.eos_token_id = original_eos
             trl_logger.removeFilter(redact)
-        online_report, _ = audit(selected, store, verify_raw=raw_verifier(tokenizer, eos))
-    if (result.global_step != max_steps or online_report["attempts"] != max_steps * args.generations
-            or not math.isfinite(result.training_loss) or not online_report["fully_scored_mixed_groups"]):
+        online_report, _ = audit(online_rows, store, verify_raw=raw_verifier(tokenizer, eos))
+    if incomplete is not None:
+        incomplete.update(online_rollout=online_report, telemetry_sha256=sha(telemetry) if telemetry.is_file() else None)
+        sc_train.write_object(args.output / 'partial-report.json', incomplete)
+        raise ValueError(incomplete['reason'])
+    if (result.global_step != max_steps or not math.isfinite(result.training_loss)
+            or online_report["fully_scored_mixed_groups"] < (max_steps if args.require_online_mixed else 1)):
         raise ValueError("GRPO candidate lacks verified updates, finite loss or fully scored mixed online rewards")
     online_report["optimizer_updates"] = result.global_step
     return {"trl": actual_trl, "loss_type": args.loss_type, "scale_rewards": config.scale_rewards,
@@ -594,7 +1079,7 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
                         "peft": version("peft"), "datasets": version("datasets"), "accelerate": version("accelerate")},
             "training": {"optimizer_steps": result.global_step, "loss": result.training_loss,
                          "lr_scheduler_type": "constant", "warmup_steps": 0},
-            "online_rollout": online_report, "lora_targets": targets,
+            "online_rollout": online_report, "lora_targets": targets, 'online_diagnostics_sha256': sha(telemetry),
             "export": export_candidate(args.output, model, tokenizer, template, eos, selected[0]["question"],
                                        torch, before)}
 
@@ -602,7 +1087,7 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
 def cli(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("--source", choices=("d0", "solo"), required=True)
+    shared.add_argument("--source", choices=("d0", "solo", 'actual-learning'), required=True)
     shared.add_argument("--prepared", type=Path, required=True)
     shared.add_argument("--approval", type=Path, required=True)
     shared.add_argument("--pool-manifest-sha256")
@@ -616,23 +1101,36 @@ def cli(argv=None):
     shared.add_argument("--model-approval", type=Path)
     shared.add_argument("--template", type=Path)
     commands = parser.add_subparsers(dest="action", required=True)
-    sampling = commands.add_parser("collect", parents=[shared])
-    sampling.add_argument("--output", type=Path, required=True)
-    sampling.add_argument("--attempts", type=int, required=True)
-    sampling.add_argument("--max-tokens", type=int, required=True)
-    sampling.add_argument("--token-budget", type=int, required=True)
-    sampling.add_argument("--temperature", type=float, default=0.7)
-    sampling.add_argument("--top-p", type=float, default=0.95)
+    for action in ('collect', 'greedy'):
+        sampling = commands.add_parser(action, parents=[shared])
+        sampling.add_argument("--output", type=Path, required=True)
+        sampling.add_argument("--attempts", type=int, required=True)
+        sampling.add_argument("--max-tokens", type=int, required=True)
+        sampling.add_argument("--token-budget", type=int, required=True)
+        sampling.add_argument("--temperature", type=float, default=0.7)
+        sampling.add_argument("--top-p", type=float, default=0.95)
     reward = commands.add_parser("reward", parents=[shared])
     reward.add_argument("--rollouts", type=Path, required=True)
     reward.add_argument("--review-queue", type=Path, help="optional private JSONL of math-correct traces for review")
     reward.add_argument("--reward-ledger", type=Path, help="optional private JSONL of reward and review states")
     reward.add_argument("--decisions", type=Path, help="optional hash-bound rationale decisions for the reward ledger")
-    rft_parser = commands.add_parser("rft", parents=[shared], help="train on human-reviewed verified rationales")
+    rationale = commands.add_parser('rationale-audit', parents=[shared], help='CPU-only deterministic source proof audit')
+    rationale.add_argument('--rollouts', type=Path, required=True)
+    rationale.add_argument('--evidence', type=Path, required=True)
+    rft_parser = commands.add_parser("rft", parents=[shared], help="train on source-verified rationales")
     continued = commands.add_parser("continue-sft", parents=[shared],
                                     help="matched RFT control using original pinned Solo supervision")
+    review_mode = rft_parser.add_mutually_exclusive_group(required=True)
+    review_mode.add_argument('--decisions', type=Path, help='existing explicit human-review protocol')
+    review_mode.add_argument('--source-rationale-review', action='store_true', help='replay source arithmetic attestation before Base RFT')
+    for source_review in (rationale, rft_parser):
+        source_review.add_argument('--independent-review', nargs=2, metavar=('JSONL', 'SHA256'),
+                                   help='pinned independent arithmetic-agent approvals for source-only RFT')
+        source_review.add_argument('--independent-proofs', nargs=2, metavar=('JSONL', 'SHA256'),
+                                   help='pinned evidence for the independent source review')
+    rft_parser.add_argument('--rft-epochs', type=int, default=1)
+    continued.add_argument('--decisions', type=Path, required=True, help='same reviews for both paired arms')
     for supervised in (rft_parser, continued):
-        supervised.add_argument("--decisions", type=Path, required=True, help="same reviews for both paired arms")
         supervised.add_argument("--training-token-budget", type=int, required=True)
         supervised.add_argument("--continuation-view", choices=("d1-short", "d2-compact", "mixed"),
                                 help="original Solo view, inferred from the SFT parent when available")
@@ -645,6 +1143,7 @@ def cli(argv=None):
     grpo_parser.add_argument("--token-budget", type=int, required=True)
     grpo_parser.add_argument("--temperature", type=float, default=0.7)
     grpo_parser.add_argument("--top-p", type=float, default=0.95)
+    grpo_parser.add_argument('--online-spares', type=int, default=4)
     for training in (rft_parser, continued, grpo_parser):
         training.add_argument("--rollouts", type=Path, required=True)
         training.add_argument("--output", type=Path, required=True)
@@ -659,18 +1158,29 @@ def cli(argv=None):
     try:
         rows, source = pool(args)
         training = args.action in {"rft", "continue-sft", "grpo"}
+        source_rft_mode = args.action == 'rft' and args.source_rationale_review
+        independent = getattr(args, 'independent_review', None)
+        proofs = getattr(args, 'independent_proofs', None)
+        if bool(independent) != bool(proofs) or independent and not (source_rft_mode or args.action == 'rationale-audit'):
+            raise ValueError('independent RFT requires both pinned agent approvals and proofs in source-review mode')
         if training:
             experiment_id = args.experiment_id or f"SC-{args.action.upper()}"
-            if (source["usage"] != "training" or not 1 <= args.max_updates <= MAX_UPDATES
+            update_cap = MAX_SOURCE_RFT_UPDATES if source_rft_mode else MAX_UPDATES
+            if (source["usage"] != "training" or not 1 <= args.max_updates <= update_cap
                     or not 0 < args.learning_rate < 1 or args.output.exists()
                     or not re.fullmatch(r"SC-[A-Za-z0-9-]+", experiment_id)):
                 raise ValueError("updates require a verified training pool, SC experiment ID, new directory and capped update plan")
-        if args.action in {"rft", "continue-sft"} and args.checkpoint_kind == "base":
+        if args.action in {"rft", "continue-sft"} and args.checkpoint_kind == "base" and not source_rft_mode:
             raise ValueError("matched supervised continuations require a verified SFT parent")
         model_dir, template, parent = checkpoint(args, source)
-        if args.action == "collect":
+        if args.action in {'collect', 'greedy'}:
             return collect_run(args, rows, source, model_dir, template, parent)
         report, reviewable, reward_rows = offline(args, rows, source, parent, model_dir, template)
+        if args.action == 'rationale-audit':
+            if args.source != 'actual-learning' or report.get('question_identity') != IDENTITY_VERSION:
+                raise ValueError('source-arithmetic review requires the verified actual-learning pool')
+            _, evidence = source_rationale_review(args, rows, reviewable, evidence_path=args.evidence, reward_rows=reward_rows)
+            return {'status': 'CPU_RATIONALE_AUDIT', 'optimizer_updates': 0, 'ledger_sha256': report['ledger_sha256'], **evidence}
         if training and report.get('question_identity') != IDENTITY_VERSION:
             raise ValueError('legacy rollouts remain available for CPU review only; training needs a newly frozen canonical pool')
         if args.action == "reward":
@@ -690,7 +1200,9 @@ def cli(argv=None):
                 write_review_queue(args.review_queue, rows, reviewable)
             return {"status": "OFFLINE_REWARD_DIAGNOSTIC", "source": source["source_kind"],
                     "reviewable_traces": len(reviewable), **report}
-        if args.action in {"rft", "continue-sft"}:
+        if source_rft_mode:
+            result = source_rft(args, rows, model_dir, template, reviewable, reward_rows)
+        elif args.action in {"rft", "continue-sft"}:
             result = supervised_continuation(args, rows, parent, model_dir, template, reviewable)
         else:
             result = grpo(args, rows, source, parent, model_dir, template, report)
@@ -699,7 +1211,7 @@ def cli(argv=None):
                     "model": parent["base_provenance"], "checkpoint": parent, "offline_reward": report,
                     "data": {**source, "release_status": source["status"], "status": "DATA_PROVENANCE_VERIFIED"},
                     "max_updates": args.max_updates, "learning_rate": args.learning_rate,
-                    "git": sc_train.git_identity(), "runner_sha256": sha(Path(__file__)), **result}
+                    "git": runtime_git_identity(), "runner_sha256": sha(Path(__file__)), **result}
         sc_train.write_object(args.output / "run_manifest.json", manifest)
         return {"status": "PASS", "method": args.action, "updates": result["training"]["optimizer_steps"],
                 "loss_type": result["loss_type"], "manifest_sha256": sha(args.output / "run_manifest.json")}
