@@ -2,7 +2,7 @@
 
 | 资产 | 使用范围与状态 | 本机或运行环境变量 |
 | --- | --- | --- |
-| 课程指定 Nemotron-CC-Math-v1 100K | 唯一训练来源。候选 ZIP 可做结构检查，课程身份仍待原包或校方校验值确认 | `STA324_TRAIN_ZIP` |
+| 课程指定 Nemotron-CC-Math-v1 100K | 唯一训练来源，课方原包身份与哈希已认证 | `STA324_TRAIN_ZIP` |
 | `valid_1000` | 验证专用。核验 1,000 行、分割和原始行序，供 E000 与后续模型按同一规则比较 | `STA324_VALIDATION_JSONL` |
 | 隐藏测试 | 由课程平台管理 | 无本地输入 |
 | `Qwen3-0.6B-Base` 与官方 Chat Template | 使用获准的本地权重和课方原始模板，记录各自哈希 | `STA324_MODEL_DIR`、`STA324_CHAT_TEMPLATE` |
@@ -11,12 +11,14 @@
 
 - **GitHub** 保存代码、通用配置、测试生成的合成样本和文档。经复核后可共享来源说明、哈希、计数和聚合指标。
 - **课程授权存储** 保存训练和验证内容、处理后的数据、逐题预测、原始日志、模型权重和 checkpoint。按角色授予组内访问权限，主机路径和凭据由成员在本机配置。
-- **VS Code** 打开项目目录即可运行离线单测和合成演示。真实资产使用上表变量指定路径，默认配置不内嵌学校主机地址。经授权后可在学校 GPU 或获准的 Colab 环境使用同样的变量。[运行手册](RUNNERS.md)
+- **VS Code** 打开项目目录即可运行离线单测和合成演示。真实资产使用上表变量指定路径，默认配置不内嵌学校主机地址。真实任务使用课方分配的 Group 3 RTX 5090。[运行手册](RUNNERS.md)
 
 ## 数据负责人的验收
 
-Phase 1 的服务器与本地候选 ZIP 字节相同，CRC 通过，内含 100,000 条 `id`、`text`、`metadata` 记录。嵌入清单声明从 NVIDIA `4plus/train` 按原顺序提取前 100,000 条。课件列出课程发放文件 `MidTerm_Project_TrainingData_100000.zip`。课方来源仍未认证，状态为 `DATA_PROVENANCE_PENDING`。
+教师发放的 100K 已验证来源、ZIP SHA-256、CRC 及 100,000 条唯一记录。冻结的校验值和 D0 split 在 [来源清单](../config/d0.course-source.json)。
+
+历史档案。Phase 1 的服务器与本地候选 ZIP 字节相同，CRC 通过，内含 100,000 条 `id`、`text`、`metadata` 记录。嵌入清单声明从 NVIDIA `4plus/train` 按原顺序提取前 100,000 条。课件列出课程发放文件 `MidTerm_Project_TrainingData_100000.zip`。当时的课程来源状态为 `DATA_PROVENANCE_PENDING`。
 
 1. 从课方取得原包或校验值。记录获取依据、包 SHA-256、CRC、记录数和字段统计。CRC 与行数通过只能证明包的结构。
 2. 只从已核验的课方 100K 制作训练数据。记录清洗代码版本、种子、输入和输出哈希，以及过滤和去重数量。训练与数据合成过程不读取验证或隐藏测试内容。
-3. 将状态和获准共享的摘要写入 `INFRA-01` 或 `DATA-01`。训练数据来源确认前，继续推进合成测试和独立的 E000 资产核验。[任务验收](FIRST_ISSUES.md) · [课程规则](COMPLIANCE.md)
+3. 将状态和获准共享的摘要写入 `INFRA-01` 或 `DATA-01`。后续 QA/CoT 需要逐题验证来源、终值和推导。[任务验收](FIRST_ISSUES.md) · [课程规则](COMPLIANCE.md)

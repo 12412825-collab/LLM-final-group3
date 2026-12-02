@@ -1,0 +1,10 @@
+# Copy this Host block to your own SSH config only if the alias is absent.
+# Replace the placeholder host, port, and account with course-issued values.
+Host sta324-group3
+    HostName COURSE_HOST
+    Port COURSE_PORT
+    User COURSE_USER
+    IdentityFile ~/.ssh/id_ed25519_sta324_group3
+    IdentitiesOnly yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3

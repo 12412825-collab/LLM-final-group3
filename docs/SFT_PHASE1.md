@@ -1,6 +1,6 @@
 # SFT Phase 1 准备与合成检查
 
-Lecture 10 第 31、39–40 页将训练来源限定为课方指定的 Nemotron-CC-Math-v1 100K。Chapter 7 的 A1 和 D 用原文抽取、清洗与 `messages` 格式组织样本。当前实现沿用显式抽取与去重，配置在 `config/sft.phase1.json`。实际训练仍待 `DATA_PROVENANCE_PENDING` 解除与 GPU 授权。[数据边界](DATASETS.md) · [课程规则](COMPLIANCE.md)
+Lecture 10 第 31、39–40 页将训练来源限定为课方指定的 Nemotron-CC-Math-v1 100K。Chapter 7 的 A1 和 D 用原文抽取、清洗与 `messages` 格式组织样本。当前实现沿用显式抽取与去重，配置在 `config/sft.phase1.json`。这一页保留 Phase 1 的合成检查与旧提取 recipe。旧 `DATA_PROVENANCE_PENDING` 状态已归档，真实 D0 训练与当前数据来源见 [团队交接](../HANDOFF.md)。[数据边界](DATASETS.md) · [课程规则](COMPLIANCE.md)
 
 ## 两种 recipe
 

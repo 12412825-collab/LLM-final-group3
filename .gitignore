@@ -8,6 +8,7 @@ id_rsa*
 id_ed25519*
 **/secrets/**
 *.local.json
+.sta324-d0.local.sh
 credentials*.json
 password*.txt
 *.xlsx

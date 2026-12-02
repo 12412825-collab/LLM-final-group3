@@ -1,4 +1,6 @@
-# 本地、学校 GPU 与 Colab 运行手册
+# 本地与 Group 3 校内运行手册
+
+当前 SSH 和 Agent 安装以 [快速上手](../QUICKSTART.md) 为准。校内 GPU 使用团队分配的 RTX 5090，操作与日志通过命令、SSH 和个人 VS Code Remote‑SSH 工作区。
 
 ## 1. 本地 CPU
 
@@ -20,7 +22,7 @@ python scripts/toy_demo.py
 在本机 `~/.ssh/config` 保存如下模板，填入课程分配值。配置保留在本机。
 
 ```sshconfig
-Host sta324-campus
+Host sta324-group3
     HostName CAMPUS_HOST
     Port CAMPUS_PORT
     User CAMPUS_USER
@@ -31,7 +33,7 @@ Host sta324-campus
 ```powershell
 ssh -V
 code --list-extensions | Select-String '^ms-vscode-remote\.remote-ssh$'
-ssh -G sta324-campus | Select-String '^(hostname|user|port|bindaddress) '
+ssh -G sta324-group3 | Select-String '^(hostname|user|port|bindaddress) '
 ```
 
 `ssh -G` 仅展开配置。已获校内网连接授权时，用下一组命令检查 TCP 和 SSH。首次出现主机密钥提示时，与课方指纹核对后再接受。若已知指纹变化，请课方确认。
@@ -40,15 +42,15 @@ ssh -G sta324-campus | Select-String '^(hostname|user|port|bindaddress) '
 $CampusHost = Read-Host 'Course SSH host'
 $CampusPort = [int](Read-Host 'Course SSH port')
 Test-NetConnection -ComputerName $CampusHost -Port $CampusPort
-ssh -o ConnectTimeout=10 sta324-campus 'true'
+ssh -o ConnectTimeout=10 sta324-group3 'true'
 $LASTEXITCODE
 ```
 
-TCP 成功仅说明端口可达。SSH 握手超时时，检查校园网、VPN 和本机路由或代理；验证失败时核对账号、端口及课方授权。需要时本机运行 `ssh -vv -o ConnectTimeout=10 sta324-campus 'true'`，分享前移除主机、账号和密钥信息。课方已开放 JupyterLab 时，可以用它的 Terminal 进行同样的受控只读检查。
+TCP 成功仅说明端口可达。SSH 握手超时时，检查校园网、VPN 和本机路由或代理；验证失败时核对账号、端口及课方授权。需要时本机运行 `ssh -vv -o ConnectTimeout=10 sta324-group3 'true'`，分享前移除主机、账号和密钥信息。
 
-若本机代理或虚拟网卡抢占校园网路由，可用 `ipconfig` 找到当前校园网接口 IPv4。经授权用 `ssh -b CAMPUS_IPV4 -o ConnectTimeout=10 sta324-campus 'true'` 验证该接口。若绑定后可用，在本机该 Host 段加 `BindAddress CAMPUS_IPV4`，再用 `ssh -G sta324-campus` 确认，供 VS Code 使用。校园网重新分配地址后需要更新此值。
+若本机代理或虚拟网卡抢占校园网路由，可用 `ipconfig` 找到当前校园网接口 IPv4。经授权用 `ssh -b CAMPUS_IPV4 -o ConnectTimeout=10 sta324-group3 'true'` 验证该接口。若绑定后可用，在本机该 Host 段加 `BindAddress CAMPUS_IPV4`，再用 `ssh -G sta324-group3` 确认，供 VS Code 使用。校园网重新分配地址后需要更新此值。
 
-VS Code 中运行 **Remote-SSH: Connect to Host…**，选 `sta324-campus`。第一次连接可能安装 VS Code Server，需获得共享环境授权。成功后从远程窗口打开本组获准的项目目录，在远程终端核对 `pwd` 和 `python --version`。定位 VS Code 启动或认证问题时查看 **Remote-SSH: Show Log**。从本机断开远程窗口即可保留远端文件。[Microsoft Remote-SSH 文档](https://code.visualstudio.com/docs/remote/ssh)
+VS Code 中运行 **Remote-SSH: Connect to Host…**，选 `sta324-group3`。第一次连接可能安装 VS Code Server，需获得共享环境授权。成功后从远程窗口打开本组获准的项目目录，在远程终端核对 `pwd` 和 `python --version`。定位 VS Code 启动或认证问题时查看 **Remote-SSH: Show Log**。从本机断开远程窗口即可保留远端文件。[Microsoft Remote-SSH 文档](https://code.visualstudio.com/docs/remote/ssh)
 
 ## 3. 学校主机预检与 E000
 
@@ -99,7 +101,9 @@ python -m sta324.benchmark score --config config/benchmark.example.json \
   > outputs/e000-summary.json
 ```
 
-## 4. SSH 不可用时的 Colab 路径
+## 4. 历史档案 · Phase 1 备选流程
+
+本节保留 Phase 1 记录。当前团队只使用 Group 3 校内 RTX 5090，SSH 故障按快速上手排查。
 
 ### CPU 验证
 

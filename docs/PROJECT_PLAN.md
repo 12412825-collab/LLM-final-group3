@@ -25,13 +25,19 @@
 
 M1 依赖 M0 中模型、模板与验证集的核验和运行授权。课程 100K 的来源核验是 M2 的前置条件。[E000 协议](E000_BASE_BENCHMARK.md)
 
+## 当前任务与看板
+
+当前 A–D 四条任务线、依赖和验收见 [团队交接](../HANDOFF.md)。组员沿用现有 Issue，自行认领负责人和非作者审查人。短程及全量作业参照 [GPU 使用登记](GPU_JOBS.md)。
+
 ## 分支和看板
 
 - `main` 放通过审查的代码。每项任务开 `codex/<issue-id>` 分支，例如 `codex/eval-02`。PR 关联 Issue，贴出实际检查命令和结果，由一名非作者审查后合并。
 - 看板列为 `Backlog`、`Ready`、`In progress`、`Review`、`Done`、`Blocked`。依赖和权限满足后进入 `Ready`。产出和验证证据齐全后进入 `Review`，审查通过并达成验收标准后进入 `Done`。阻塞卡片记录依赖与恢复条件。
 - 使用 `area:infra`、`area:eval`、`area:data`、`area:training` 标注领域，使用 `priority:P0`、`priority:P1`、`priority:P2` 标注优先级。`blocked` 用于同步阻塞状态。
 
-| 首批 Issue | 负责人 · 审查 | 建议初始列 |
+下表保留立项时的建议，当前状态见团队交接和对应 Issue。
+
+| 首批 Issue | 负责人 · 审查 | 历史初始列 |
 | --- | --- | --- |
 | `INFRA-01` 校园连接与资产审计 | 数据 · 集成 | Ready，先整理本地审计证据 |
 | `EVAL-01` 验证、解析与评分基础 | 评测 · 数据 | Review，离线代码和合成测试待组员审查 |
