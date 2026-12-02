@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -21,6 +22,9 @@ from sta324.benchmark_config import MODEL_NAME
 from sta324.evaluation import ValidationRow
 from sta324.generate import _write_predictions, generate_batches
 from sta324.sc_score import diagnose
+from sta324.sc_sft_diagnostics import (ANSWER, MASK, RAW_BODY, REASONING, LossAudit, classify_end,
+                                      configured_stop_ids, parameter_delta, probe_stops, shifted_objective,
+                                      snapshot_parameters, trajectory_metrics, validate_labeled_sequence)
 from sta324.sft import SPECIAL
 
 
@@ -208,6 +212,7 @@ class Example:
     labels: tuple
     prompt_ids: tuple
     assistant_tokens: int
+    target_kinds: tuple = ()
 
 
 def encode_raw_completion(raw, tokenizer, prompt, prompt_ids):
@@ -231,15 +236,18 @@ def encode_raw_completion(raw, tokenizer, prompt, prompt_ids):
         raise ValueError("raw completion EOS or prompt boundary is invalid")
     if tokens[-1] not in eos_ids:
         tokens += (stop_id,)
-    return Example(prompt_ids + tokens, (-100,) * len(prompt_ids) + tokens, prompt_ids, len(tokens))
+    kinds = (MASK,) * len(prompt_ids) + (RAW_BODY,) * (len(tokens) - 1) + (classify_end(tokenizer, tokens[-1]),)
+    return Example(prompt_ids + tokens, (-100,) * len(prompt_ids) + tokens, prompt_ids, len(tokens), kinds)
 
 
-def encode_row(row, tokenizer, template):
+def encode_row(row, tokenizer, template, end_supervision="template"):
     messages = [{"role": "user", "content": row["question"]}]
     prompt = tokenizer.apply_chat_template(messages, chat_template=template, tokenize=False, add_generation_prompt=True)
     prompt_ids = tuple(tokenizer(prompt, add_special_tokens=False)["input_ids"])
     if "completion" in row:
         # This in-memory path is used by the separately audited continuation replay. The split loader rejects it.
+        if end_supervision != "template":
+            raise ValueError("a raw audited continuation cannot use modified stop targets")
         return encode_raw_completion(row["completion"], tokenizer, prompt, prompt_ids)
 
     answer = row["answer"].strip()
@@ -294,10 +302,23 @@ def encode_row(row, tokenizer, template):
     if boxed not in tokenizer.decode(supervised, skip_special_tokens=False):
         raise ValueError("source answer did not survive assistant tokenization")
     labels = (-100,) * loss_start + supervised + (-100,) * (len(full_ids) - stop_position - 1)
-    return Example(full_ids, labels, prompt_ids, len(supervised))
+    answer_start = full.rfind(boxed, len(prompt), offsets[stop_position][0])
+    if answer_start < len(prompt):
+        raise ValueError("cannot locate the final verified answer before the assistant stop")
+    kinds = ((MASK,) * loss_start
+             + tuple(ANSWER if end > answer_start else REASONING for _, end in offsets[loss_start:stop_position])
+             + (classify_end(tokenizer, full_ids[stop_position]),)
+             + (MASK,) * (len(full_ids) - stop_position - 1))
+    if end_supervision == "dual-stop":
+        verified_stops = configured_stop_ids(tokenizer)
+        if len(verified_stops) != 2 or full_ids[stop_position] != verified_stops[0]:
+            raise ValueError("dual-stop requires a verified native turn-end target and a distinct document end")
+    result = Example(full_ids, labels, prompt_ids, sum(kind != MASK for kind in kinds), kinds)
+    validate_labeled_sequence(result)
+    return result
 
 
-def encode_splits(splits, tokenizer, template, shared):
+def encode_splits(splits, tokenizer, template, shared, *, end_supervision="template"):
     encoded = {}
     retained = {}
     counts = {}
@@ -305,7 +326,7 @@ def encode_splits(splits, tokenizer, template, shared):
         retained[split], encoded[split] = [], []
         for number, row in enumerate(splits[split], 1):
             try:
-                entry = encode_row(row, tokenizer, template)
+                entry = encode_row(row, tokenizer, template, end_supervision)
             except ValueError as error:
                 raise ValueError(f"{split} row {number}: {error}") from None
             if len(entry.input_ids) <= shared["max_sequence_length"]:
@@ -318,6 +339,42 @@ def encode_splits(splits, tokenizer, template, shared):
                          "max_kept_sequence": max(len(item.input_ids) for item in encoded[split]),
                          "truncated": 0, "available_assistant_tokens": sum(x.assistant_tokens for x in encoded[split])}
     return encoded, retained, counts
+
+
+def select_answer_style(splits, style):
+    train = splits["train"]
+    if style != "prepared" and any("completion" in row for row in train):
+        raise ValueError("an audited raw completion may only use its prepared style")
+    if style == "short":
+        train = [{key: value for key, value in row.items() if key != "rationale"} for row in train]
+    counts = Counter("raw" if "completion" in row else "cot" if row.get("rationale", "").strip() else "short"
+                     for row in train)
+    if style == "cot" and set(counts) != {"cot"}:
+        raise ValueError("cot style requires a verified rationale in every prepared train row")
+    if style == "mix" and set(counts) != {"short", "cot"}:
+        raise ValueError("mix style requires a prepared cohort containing both verified styles")
+    return {**splits, "train": train}, dict(counts)
+
+
+def solo_release_binding(data, model_info, style, *, plan_only):
+    release_status = data.get("release_status", data.get("status"))
+    expected_styles = {"d1-short": "short", "d2-compact": "cot", "mixed": "mix"}
+    if (release_status != "AUDITED_DATA_ONLY_TRAIN_VIEWS" or data.get("ready") is not True
+            or data.get("scope") != "COURSE_SOURCE_VERIFIED" or data.get("usage") != "training"
+            or not verified_hash(data.get("archive_sha256")) or not verified_hash(data.get("prepared_manifest_sha256"))):
+        raise ValueError("a pinned final Solo release is required")
+    if data.get("variant") not in expected_styles or style not in {"prepared", expected_styles[data["variant"]]}:
+        raise ValueError("answer style must preserve the published Solo train view")
+    token_fingerprints = data["tokenizer_sha256"]
+    approved_files = model_info["files"]
+    mismatches = sorted(name for name, digest in token_fingerprints.items() if approved_files.get(name) != digest)
+    same_template = data["course_template_sha256"] == model_info["template_sha256"]
+    verified = len(token_fingerprints) == 6 and not mismatches and same_template
+    if not verified and not plan_only:
+        raise ValueError("Solo optimization requires the exact release tokenizer and course-template bytes")
+    return {"status": "DATA_PROVENANCE_VERIFIED" if verified and not plan_only else release_status,
+            "release_status": release_status, "release_tokenizer_and_template_verified": verified,
+            "release_tokenizer_mismatch_files": mismatches, "release_template_match": same_template}
 
 
 def plan_batches(examples, shared, seed, profile):
@@ -368,7 +425,8 @@ def batch_tensors(torch, examples, pad_id, device):
             (("input_ids", input_ids), ("attention_mask", attention), ("labels", labels))}
 
 
-def train_model(torch, model, examples, steps, tokenizer, settings, learning_rate, device, precision):
+def train_model(torch, model, examples, steps, tokenizer, settings, learning_rate, device, precision, *,
+                audit_loss=False, audit_update_step=None, checkpoint=None, end_supervision="template"):
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=settings["weight_decay"], foreach=False)
     warmup = math.ceil(settings["warmup_fraction"] * len(steps))
@@ -384,6 +442,11 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
     loss_tokens_sum = 0
     gradient_norms = []
     losses = []
+    marginal = end_supervision == "dual-stop"
+    loss_audit = LossAudit() if audit_loss or marginal else None
+    stop_ids = configured_stop_ids(tokenizer) if loss_audit is not None else ()
+    update_audit = None
+    checkpoint_seconds = 0.0
     for step_index, batches in enumerate(steps, 1):
         batch_examples = [[examples[index] for index in batch] for batch in batches]
         step_tokens = sum(sample.assistant_tokens for batch in batch_examples for sample in batch)
@@ -398,7 +461,17 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
             input_tokens += int(tensors["attention_mask"].sum().item())
             loss_tokens_sum += actual_tokens
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=precision != "fp32"):
-                loss = model(**tensors, use_cache=False).loss
+                if loss_audit is None:
+                    loss = model(**tensors, use_cache=False).loss
+                else:
+                    output = model(input_ids=tensors["input_ids"], attention_mask=tensors["attention_mask"],
+                                   use_cache=False)
+            if loss_audit is not None:
+                classified = shifted_objective(torch, output.logits, examples_in_batch, tensors, stop_ids,
+                                               marginal=marginal)
+                loss = classified[1].mean()
+                loss_audit.update(classified, examples_in_batch, tensors)
+                del output, classified
             if not torch.isfinite(loss).item():
                 raise RuntimeError("nonfinite training loss")
             scale.scale(loss * (actual_tokens / step_tokens)).backward()
@@ -409,14 +482,26 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
         gradient_norms.append(float(gradient.item()))
         if gradient_norms[-1] == 0:
             raise RuntimeError("zero aggregate gradient")
+        snapshot = snapshot_parameters(trainable) if step_index == audit_update_step else None
         scale.step(optimizer)
         scale.update()
+        if snapshot is not None:
+            update_audit = {"optimizer_step": step_index, "learning_rate": optimizer.param_groups[0]["lr"],
+                            "pre_clip_gradient_l2": gradient_norms[-1], **parameter_delta(torch, trainable, snapshot)}
+            del snapshot
+        if checkpoint is not None:
+            at_checkpoint = time.perf_counter()
+            checkpoint(step_index, loss_tokens_sum, model)
+            checkpoint_seconds += time.perf_counter() - at_checkpoint
     duration = time.perf_counter() - started
     return {"optimizer_steps": len(steps), "input_tokens": input_tokens, "assistant_loss_tokens": loss_tokens_sum,
             "training_wall_clock_seconds": duration, "assistant_tokens_per_second": loss_tokens_sum / duration,
+            "checkpoint_callback_seconds": checkpoint_seconds,
+            "training_excluding_checkpoint_callbacks_seconds": duration - checkpoint_seconds,
             "train_loss_token_weighted": sum(loss * count for loss, count in losses) / loss_tokens_sum,
             "gradient_norm_min": min(gradient_norms), "gradient_norm_max": max(gradient_norms),
-            "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None}
+            "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+            "loss_audit": loss_audit.summary() if loss_audit is not None else None, "update_audit": update_audit}
 
 
 def dev_metrics(torch, transformers, model, tokenizer, template, rows, shared, predictions_path):
@@ -499,12 +584,22 @@ def reload_export(output):
 
 def git_identity():
     def git(*args):
-        process = subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, encoding="utf-8", check=False)
+        try:
+            process = subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, encoding="utf-8", check=False)
+        except FileNotFoundError:
+            return None
         return process.stdout.strip() if process.returncode == 0 else None
 
     root = git("rev-parse", "--show-toplevel")
     if root is None or Path(root).resolve() != REPO:
-        return {"commit": None, "branch": None, "dirty": None}
+        empty = {"commit": None, "branch": None, "dirty": None}
+        try:
+            from sta324.sc_source import archive_identity
+        except ModuleNotFoundError as error:
+            if error.name != "sta324.sc_source":
+                raise
+            return empty
+        return archive_identity(REPO) or empty
     status = git("status", "--porcelain")
     return {"commit": git("rev-parse", "HEAD"), "branch": git("branch", "--show-current"),
             "dirty": bool(status) if status is not None else None}
@@ -530,15 +625,18 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
     import transformers
 
     started_at = datetime.now().astimezone().isoformat()
+    source_identity = git_identity()
     seed = config["seed"]
     transformers.set_seed(seed)
     device = torch.device(args.device)
-    if device.type == "cpu" and args.precision != "fp32":
-        raise ValueError("use fp32 on CPU")
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA runtime is unavailable")
-    if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
-        raise ValueError("this CUDA device does not support bf16")
+    plan_only = getattr(args, "plan_only", False)
+    if not plan_only:
+        if device.type == "cpu" and args.precision != "fp32":
+            raise ValueError("use fp32 on CPU")
+        if device.type == "cuda" and not torch.cuda.is_available():
+            raise ValueError("CUDA runtime is unavailable")
+        if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
+            raise ValueError("this CUDA device does not support bf16")
     if toy:
         torch.set_num_threads(1)
     template = template_path.read_text(encoding="utf-8-sig")
@@ -548,11 +646,55 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
         tokenizer.pad_token = tokenizer.eos_token
     if tokenizer.pad_token_id is None:
         raise ValueError("tokenizer exposes neither padding nor EOS")
-    encoded, retained, data_counts = encode_splits(splits, tokenizer, template, shared)
+    style = getattr(args, "answer_style", "prepared")
+    end_supervision = getattr(args, "end_supervision", "template")
+    data_kind = getattr(args, "data_kind", "prepared")
+    release = solo_release_binding(data, model_info, style, plan_only=plan_only) if data_kind == "solo" else {}
+    splits, style_counts = select_answer_style(splits, style)
+    encoded, retained, data_counts = encode_splits(splits, tokenizer, template, shared,
+                                                   end_supervision=end_supervision)
+    if release and not plan_only and any(info["excluded_overlength"] for info in data_counts.values()):
+        raise ValueError("Solo training configuration would exclude rows from the frozen train/dev views")
     profile = toy or args.profile
-    if getattr(args, "base_dev", False) and config["candidates"][candidate]["method"] != "lora":
-        raise ValueError("--base-dev requires a LoRA run")
     steps, expected_tokens = plan_batches(encoded["train"], shared, seed, profile)
+    audit_step = getattr(args, "audit_update_step", None)
+    checkpoint_steps = set(getattr(args, "checkpoint_step", ()))
+    stop_probe_limit = getattr(args, "stop_probe_limit", 0)
+    stop_probe_cap = getattr(args, "stop_probe_max_new_tokens", 128)
+    if audit_step is not None and not 1 <= audit_step <= len(steps):
+        raise ValueError("audit update step is outside the actual optimizer step plan")
+    if any(not 1 <= step < len(steps) for step in checkpoint_steps):
+        raise ValueError("checkpoint steps must precede the final exported step")
+    if (not 0 <= stop_probe_limit <= len(retained["dev"])
+            or (stop_probe_limit and not 1 <= stop_probe_cap <= shared["dev_max_new_tokens"])):
+        raise ValueError("stop probe must be bounded by retained internal dev and its decode cap")
+    architecture = {"answer_style": style, "train_styles": style_counts, "end_supervision": end_supervision,
+                    "data_kind": data_kind,
+                    "ordered_train_input_sha256": stable_hash([row["id"] for row in retained["train"]]),
+                    "sample_exposure_order_sha256": stable_hash([
+                        retained["train"][index]["id"] for step in steps for batch in step for index in batch
+                    ])}
+    data_report = {"prepared_manifest_sha256": data["prepared_manifest_sha256"], "source_sha256": data["source_sha256"],
+                   "archive_sha256": data.get("archive_sha256"), "scope": data["scope"], "status": data.get("status"),
+                   "splits": data["splits"], "rows": data_counts}
+    data_report.update({key: data[key] for key in (
+        "selection", "view", "paired_questions_sha256", "train_rows_sha256", "regression_dev_sha256",
+        "dev_kind", "ordered_pool_sha256", "usage", "variant", "source_manifest_sha256", "release_status",
+        "release_evidence_sha256", "approval_sha256", "collator_receipt_sha256",
+    ) if key in data})
+    data_report.update(release)
+    plan_report = {"planned_assistant_tokens": expected_tokens, "batch_plan_sha256": stable_hash(steps),
+                   "assistant_labels_sha256": label_hash(encoded["train"]),
+                   "ordered_dev_ids_sha256": stable_hash([row["id"] for row in retained["dev"]]),
+                   "training_examples_exposed": sum(len(batch) for step in steps for batch in step)}
+    if plan_only:
+        out.mkdir(parents=True, exist_ok=False)
+        planned = {"status": "PLAN_ONLY", "scope": "LOCAL PLAN / NOT TRAINED", "experiment_id": candidate,
+                   "git": source_identity, "config_sha256": sha(args.config), "model": model_info,
+                   "seed": seed, "mode": "profile" if profile else "budget", "shared": shared,
+                   "architecture": architecture, "data": data_report, "optimizer_steps": len(steps), **plan_report}
+        write_object(out / "plan_manifest.json", planned)
+        return planned
     model = transformers.AutoModelForCausalLM.from_pretrained(
         base_dir, local_files_only=True, trust_remote_code=False, use_safetensors=True, dtype=torch.float32,
     ).to(device)
@@ -576,14 +718,74 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
     probe_ids = list(encoded["dev"][0].prompt_ids[:24])
     before = fingerprint(torch, model, probe_ids)
     out.mkdir(parents=True, exist_ok=False)
+    trajectory = None
+    if stop_probe_limit:
+        stops = configured_stop_ids(tokenizer)
+        if not stops:
+            raise ValueError("verified tokenizer supplies no stop token for trajectory audit")
+        trajectory_rows = tuple(retained["dev"][:stop_probe_limit])
+        trajectory_examples = tuple(encoded["dev"][:stop_probe_limit])
+        trajectory_dir = out / "trajectory"
+        trajectory_dir.mkdir()
+        trajectory = {"scope": "internal dev diagnostic only", "rows": stop_probe_limit,
+                      "diagnostic_set_sha256": stable_hash([
+                          (row["id"], row["question"], row["answer"], example.prompt_ids)
+                          for row, example in zip(trajectory_rows, trajectory_examples, strict=True)
+                      ]), "decode": {"do_sample": False, "num_beams": 1, "num_return_sequences": 1,
+                                     "max_new_tokens": stop_probe_cap, "eos_token_ids": sorted(stops)}, "steps": []}
+
+    def run_checkpoint_probe(step, tokens_seen, current_model, source):
+        if trajectory is None:
+            return None
+        name = f"step-{step:06d}"
+        trace = out / "stop_probes.jsonl" if source == "final_export" else trajectory_dir / f"{name}.jsonl"
+        metrics_path = trajectory_dir / f"{name}.metrics.json"
+        started = time.perf_counter()
+        traces = probe_stops(torch, transformers, current_model, tokenizer, trajectory_rows,
+                             trajectory_examples, stops, stop_probe_limit, stop_probe_cap)
+        metrics = trajectory_metrics(trajectory_rows, traces)
+        _write_predictions(trace, traces)
+        details = {"optimizer_step": step, "assistant_loss_tokens": tokens_seen, "checkpoint": source,
+                   "diagnostic_set_sha256": trajectory["diagnostic_set_sha256"], "decode": trajectory["decode"],
+                   "trace_path": trace.relative_to(out).as_posix(), "trace_sha256": sha(trace),
+                   **metrics, "probe_wall_clock_seconds": time.perf_counter() - started}
+        write_object(metrics_path, details)
+        record = {**details, "metrics_path": metrics_path.relative_to(out).as_posix(), "metrics_sha256": sha(metrics_path)}
+        trajectory["steps"].append(record)
+        return record
+
+    if stop_probe_limit:
+        with model.disable_adapter() if settings["method"] == "lora" else nullcontext():
+            run_checkpoint_probe(0, 0, model, "base")
     if getattr(args, "base_dev", False):
         # A freshly initialized PEFT adapter is a no-op, but disable it explicitly for Base.
-        with model.disable_adapter():
+        with model.disable_adapter() if settings["method"] == "lora" else nullcontext():
             baseline = dev_metrics(torch, transformers, model, tokenizer, template, retained["dev"], shared,
                                    out / "base_dev_predictions.jsonl")
         write_object(out / "base_dev.json", baseline)
+    intermediate = []
+
+    def save_checkpoint(step, tokens_seen, current_model):
+        if step not in checkpoint_steps:
+            return
+        path = out / "intermediate" / f"step-{step:06d}"
+        current_model.save_pretrained(path, safe_serialization=True)
+        tokenizer.chat_template = template
+        tokenizer.save_pretrained(path)
+        (path / "chat_template.jinja").write_bytes(template_path.read_bytes())
+        checkpoint_record = {"optimizer_step": step, "assistant_loss_tokens": tokens_seen,
+                             "path": path.relative_to(out).as_posix(),
+                             "format": "adapter" if settings["method"] == "lora" else "full_weights",
+                             "files": {file.name: sha(file) for file in sorted(path.iterdir()) if file.is_file()}}
+        step_probe = run_checkpoint_probe(step, tokens_seen, current_model, "intermediate_checkpoint")
+        if step_probe is not None:
+            checkpoint_record["trajectory_metrics_sha256"] = step_probe["metrics_sha256"]
+        intermediate.append(checkpoint_record)
+
     report = train_model(torch, model, encoded["train"], steps, tokenizer, shared,
-                         settings["learning_rate"], device, args.precision)
+                         settings["learning_rate"], device, args.precision,
+                         audit_loss=getattr(args, "audit_loss", False), audit_update_step=audit_step,
+                         checkpoint=save_checkpoint if checkpoint_steps else None, end_supervision=end_supervision)
     if report["assistant_loss_tokens"] != expected_tokens:
         raise RuntimeError("actual supervision differs from the planned paired budget")
     fitted = fingerprint(torch, model, probe_ids)
@@ -599,6 +801,11 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
     torch.testing.assert_close(exported, fitted, atol=tolerance, rtol=tolerance)
     dev = dev_metrics(torch, transformers, model, tokenizer, template, retained["dev"], shared,
                       out / "dev_predictions.jsonl")
+    final_probe = run_checkpoint_probe(report["optimizer_steps"], report["assistant_loss_tokens"], model, "final_export")
+    if final_probe is not None:
+        dev["stop_probe"] = {"rows": stop_probe_limit, "cap": stop_probe_cap, "sha256": final_probe["trace_sha256"],
+                             "scope": "internal dev diagnostic only"}
+        dev["trajectory"] = trajectory
     artifact = out / MODEL_NAME
     model.save_pretrained(artifact, safe_serialization=True)
     tokenizer.chat_template = template
@@ -624,22 +831,18 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
             packages[name] = version(name)
         except PackageNotFoundError:
             packages[name] = None
-    outcome = {"scope": TOY if toy else "LOCAL_METRIC", "status": "PASS", "experiment_id": candidate,
-               "owner": os.environ.get("STA324_RUN_OWNER", "unspecified").strip() or "unspecified", "run_id": out.name, "git": git_identity(), "started_at": started_at,
+    scope = TOY if toy else "LOCAL_DIAGNOSTIC / NOT OFFICIAL" if data_kind == "d0" else "LOCAL_METRIC"
+    outcome = {"scope": scope, "status": "PASS", "experiment_id": candidate,
+               "owner": os.environ.get("STA324_RUN_OWNER", "unspecified").strip() or "unspecified", "run_id": out.name, "git": source_identity, "started_at": started_at,
                "completed_at": datetime.now().astimezone().isoformat(), "runner_sha256": sha(Path(__file__)),
                "config_sha256": sha(args.config), "seed": seed, "mode": "profile" if profile else "budget",
                "model": model_info, "candidate": settings, "shared": shared,
-               "data": {"prepared_manifest_sha256": data["prepared_manifest_sha256"], "source_sha256": data["source_sha256"],
-                        "archive_sha256": data.get("archive_sha256"), "scope": data["scope"],
-                        "status": data.get("status"), "splits": data["splits"], "rows": data_counts},
+               "architecture": {**architecture, "intermediate_checkpoints": intermediate}, "data": data_report,
                "runtime": {"device": str(device), "precision": args.precision, "cuda": torch.version.cuda,
                            "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
                            "python": sys.version.split()[0], "packages": packages},
                "training": {**report, "trainable_parameters": trainable_count, "base_parameters": original_parameter_count,
-                            "adapter_targets": targets, "planned_assistant_tokens": expected_tokens,
-                            "batch_plan_sha256": stable_hash(steps),
-                            "assistant_labels_sha256": label_hash(encoded["train"]),
-                            "probe_change_max_abs": update},
+                            "adapter_targets": targets, **plan_report, "probe_change_max_abs": update},
                "dev": dev, "formal_evaluation": "NOT_RUN",
                "export": {"format": "standalone Transformers safetensors",
                           "max_merge_logit_delta": float((exported - fitted).abs().max().item()),
@@ -677,6 +880,28 @@ def compare(paths):
             "formal_evaluation": "NOT_RUN"}
 
 
+def load_training_data(args, seed):
+    solo_values = (args.solo_variant, args.expected_prepared_sha256, args.frozen_dev_root)
+    if args.data_kind == "solo":
+        from sta324.sc_arch_data import load_solo_sft
+
+        if any(value is None for value in solo_values) or args.train_limit is not None:
+            raise ValueError("solo requires the release variant, pinned manifest and frozen dev root")
+        return load_solo_sft(args.prepared, args.course_approval, variant=args.solo_variant,
+                             expected_manifest_sha256=args.expected_prepared_sha256, dev_root=args.frozen_dev_root)
+    if any(value is not None for value in solo_values):
+        raise ValueError("solo release options require --data-kind solo")
+    if args.data_kind == "d0":
+        from sta324.sc_arch_data import load_d0_sft
+
+        if args.train_limit is None or args.train_limit < 1:
+            raise ValueError("a bounded D0 selection requires a positive --train-limit")
+        return load_d0_sft(args.prepared, args.course_approval, limit=args.train_limit, seed=seed)
+    if args.train_limit is not None:
+        raise ValueError("--train-limit requires --data-kind d0")
+    return load_splits(args.prepared, args.course_approval)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -691,7 +916,20 @@ def main():
             command.add_argument("--device", required=True, choices=("cpu", "cuda"))
             command.add_argument("--precision", required=True, choices=("fp32", "bf16", "fp16"))
             command.add_argument("--profile", action="store_true")
-            command.add_argument("--base-dev", action="store_true", help="score the untrained LoRA base on identical dev rows")
+            command.add_argument("--base-dev", action="store_true", help="score the untrained base on identical dev rows")
+            command.add_argument("--answer-style", choices=("prepared", "short", "cot", "mix"), default="prepared")
+            command.add_argument("--end-supervision", choices=("template", "dual-stop"), default="template")
+            command.add_argument("--audit-loss", action="store_true", help="record actual shifted label masks and NLL by target kind")
+            command.add_argument("--audit-update-step", type=int, help="measure the exact delta of all trainable parameters once")
+            command.add_argument("--checkpoint-step", type=int, action="append", default=[])
+            command.add_argument("--stop-probe-limit", type=int, default=0)
+            command.add_argument("--stop-probe-max-new-tokens", type=int, default=128)
+            command.add_argument("--plan-only", action="store_true", help="tokenize and freeze the comparison before training")
+            command.add_argument("--data-kind", choices=("prepared", "d0", "solo"), default="prepared")
+            command.add_argument("--train-limit", type=int)
+            command.add_argument("--solo-variant", choices=("d1-short", "d2-compact", "mixed"))
+            command.add_argument("--expected-prepared-sha256")
+            command.add_argument("--frozen-dev-root", type=Path)
     commands.add_parser("reload").add_argument("--output", type=Path, required=True)
     commands.add_parser("compare").add_argument("runs", type=Path, nargs=4)
     args = parser.parse_args()
@@ -710,7 +948,7 @@ def main():
             result = smoke(args, sys.modules[__name__])
         else:
             config, shared = load_config(args.config, toy=False)
-            splits, data = load_splits(args.prepared, args.course_approval)
+            splits, data = load_training_data(args, config["seed"])
             model_info = verify_base(args.model_dir, args.template, args.model_approval)
             result = run_candidate(args, config, shared, args.experiment, splits, data, model_info, args.model_dir,
                                    args.template, args.output, toy=False)

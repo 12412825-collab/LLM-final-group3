@@ -23,7 +23,7 @@ def _sha256(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def generate_batches(rows, template, tokenizer, model, generation_config, batch_size, finish_counts, *, diagnostics=None):
+def generate_batches(rows, template, tokenizer, model, generation_config, batch_size, finish_counts, *, diagnostics=None, include_token_ids=False):
     """Render question-only messages and decode only generated token suffixes."""
     for start in range(0, len(rows), batch_size):
         batch = rows[start:start + batch_size]
@@ -40,10 +40,14 @@ def generate_batches(rows, template, tokenizer, model, generation_config, batch_
         generated = model.generate(**encoded, generation_config=generation_config)
         suffixes = generated[:, input_width:].tolist()
         elapsed = time.perf_counter() - batch_start
-        completions = tokenizer.batch_decode(suffixes, skip_special_tokens=True)
-        stop_ids = set(generation_config.eos_token_id)
-        for index, (_, token_ids, completion) in enumerate(zip(batch, suffixes, completions, strict=True), start=start):
-            stop = next((i for i, token in enumerate(token_ids) if token in stop_ids), None)
+        eos = generation_config.eos_token_id
+        stop_ids = {eos} if isinstance(eos, int) else set(eos or ())
+        stops = [next((i for i, token in enumerate(token_ids) if token in stop_ids), None) for token_ids in suffixes]
+        effective = [ids if stop is None else ids[:stop + 1] for ids, stop in zip(suffixes, stops, strict=True)]
+        completions = tokenizer.batch_decode(effective if include_token_ids else suffixes, skip_special_tokens=True)
+        for index, (_, token_ids, stop, actual_ids, completion) in enumerate(
+            zip(batch, suffixes, stops, effective, completions, strict=True), start=start
+        ):
             finish = "stop_token" if stop is not None else (
                 "length" if len(token_ids) == generation_config.max_new_tokens else "other")
             finish_counts[finish] += 1
@@ -51,6 +55,8 @@ def generate_batches(rows, template, tokenizer, model, generation_config, batch_
                 diagnostics.append({"row": index, "finish_reason": finish,
                                     "generated_tokens": len(token_ids) if stop is None else stop + 1,
                                     "batch_size": len(batch), "batch_generation_seconds": elapsed})
+                if include_token_ids:
+                    diagnostics[-1].update(output_token_ids=actual_ids, text=completion)
             yield {"row": index, "completion": completion}
 
 
