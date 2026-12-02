@@ -156,3 +156,33 @@ class PrivateDataAcceptance(unittest.TestCase):
         root, digest = self.make_solo(different_gold=True)
         with self.assertRaisesRegex(ValueError, "ordered questions, gold or grouping"):
             data.load_solo_pool(root, self.approval, limit=1, expected_manifest_sha256=digest)
+
+    def test_v2_adapter_accepts_rational_tuple_but_rejects_zero_denominator(self):
+        root, _ = self.make_solo()
+        row = json.loads((root / "D1.paired.jsonl").read_text(encoding="utf-8"))
+        row["answer_type"] = "ordered_tuple"
+        lineage = {"warc_id": "synthetic-source"}
+        for answer in ("(-2/7,3/4)", "(0.5,-4)"):
+            with self.subTest(answer=answer):
+                row["answer"] = answer
+                row["messages"][1]["content"] = rf"\boxed{{{answer}}}"
+                self.assertEqual(data._adapt_solo(row, lineage, row["dataset_version"], "D1")["answer"], answer)
+        row["answer"] = "(2/0,3)"
+        row["messages"][1]["content"] = r"\boxed{(2/0,3)}"
+        with self.assertRaisesRegex(ValueError, "unknown or unverified Solo answer type"):
+            data._adapt_solo(row, lineage, row["dataset_version"], "D1")
+
+    def test_v2_source_construction_requires_short_view_and_bound_verifier(self):
+        root, _ = self.make_solo()
+        row = json.loads((root / "D1.paired.jsonl").read_text(encoding="utf-8"))
+        row.update(target_origin="certified_course_source_constructed_relation",
+                   dataset_version="synthetic-test-v2", variant="short_only")
+        lineage = {"warc_id": "synthetic-source", "verifier": "source-construction-v2"}
+        self.assertEqual(data._adapt_solo(row, lineage, row["dataset_version"], "short_only")["answer"], row["answer"])
+        for version, variant, verifier in (("synthetic-test-v1", "short_only", "source-construction-v2"),
+                                           ("synthetic-test-v2", "D1", "source-construction-v2"),
+                                           ("synthetic-test-v2", "short_only", "unverified")):
+            with self.subTest(version=version, variant=variant, verifier=verifier):
+                row.update(dataset_version=version, variant=variant)
+                with self.assertRaisesRegex(ValueError, "unexpected Solo training row field or origin"):
+                    data._adapt_solo(row, {**lineage, "verifier": verifier}, version, variant)
