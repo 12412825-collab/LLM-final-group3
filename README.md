@@ -14,17 +14,16 @@
 
 四个角色为数据、评测、训练和集成。组员先认领 Issue，从 `main` 创建 `codex/<issue-id>` 分支，在 PR 中附上测试和验收证据，由一位非作者审查后合并。[分工与验收](docs/PROJECT_PLAN.md) · [首批五项任务](docs/FIRST_ISSUES.md)
 
-## 用 VS Code 运行
+## 快速开始
 
-队员可在校内通过 VS Code Remote-SSH 生成冻结 D0，运行 20 步验收或完整首轮 All-linear LoRA，并查看日志和重载证据。[D0 队员复跑手册](docs/TEAM_D0.md) · [训练 Issue #5](https://github.com/12412825-collab/LLM-final-group3/issues/5)
+首次接入请使用 [QUICKSTART](QUICKSTART.md)。它覆盖 Windows 一次配置、Linux/macOS、无交互 SSH 和只读环境检查。已有环境可直接用 [D0 复跑](docs/TEAM_D0.md) 或 [GPU 排期、诊断和评测](docs/GPU_JOBS.md)。
 
-```sh
-git clone https://github.com/12412825-collab/LLM-final-group3.git
-cd LLM-final-group3
-code .
-```
+## 当前进展
 
-选择 Python 3.11 或 3.12。在命令面板运行 **Tasks: Run Task**，选择 **STA324 · 运行单元测试** 或 **STA324 · 运行 TOY 演示**。这两个任务只需 Python 标准库。TOY 是合成演示，正式 E000 在获准环境按固定配置运行。[VS Code、校内 SSH 与 Colab](docs/RUNNERS.md) · [E000 评测协议](docs/E000_BASE_BENCHMARK.md)
+- 课方 100K 已认证。成员电脑上的 BatchMode SSH 已接入 Group 3 RTX 5090。各队友分别完成自己的认证验收。
+- 真实 D0 192 步 all-linear LoRA 已导出并通过独立重载。同卡内部 dev 中 Base **21/48**、候选 **36/48**，75% 属于固定内部 48 题。
+- R1 真实诊断中 Base **8/8 遇 EOS**、候选 **8/8 触顶**。参考答案末尾 EOS 概率中位数为 **79.65% → 0.0422%**。R2 BF16/vLLM 小批候选 **8/8 到达 9,012 个生成 token**。
+- 候选课程 1,000 题与首交待完成。下一步是停止行为修复、课程全量评测和可信应用题 QA/CoT。 [团队交接](HANDOFF.md) · [实验登记](experiments/README.md)
 
 ## 项目文件与数据
 
@@ -35,4 +34,4 @@ code .
 | `config/`、`.vscode/` | 评测配置示例和工作区任务 |
 | `docs/`、`.github/` | 数据规则、运行手册、实验记录模板、协作模板和 CI |
 
-真实训练集、验证集、权重、逐题预测以及凭据留在授权存储，通过本机环境变量配置。正式 SFT 需要核实课方发放的 100K 原包或校验值。1,000 条验证集仅用于评测。[数据与制品管理](docs/DATASETS.md) · [课程规则](docs/COMPLIANCE.md)
+真实训练集、验证集、权重、逐题预测以及凭据留在授权存储，通过本机环境变量配置。正式 SFT 使用已核验的课方 100K，复跑时校验冻结来源清单。1,000 条验证集仅用于评测。[数据与制品管理](docs/DATASETS.md) · [课程规则](docs/COMPLIANCE.md)

@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -31,7 +32,8 @@ def matches_config_digest(path, expected):
     return expected in {sha256(raw).hexdigest() for raw in (data, lf, lf.replace(b"\n", b"\r\n"))}
 
 
-def run(config_path, output, *, checkpoint=None, experiment_id=None, reference_manifest=None):
+def run(config_path, output, *, checkpoint=None, experiment_id=None, reference_manifest=None,
+        audit_output=None, pilot_first_eight=False):
     config = load_config(config_path)
     model_path = config.assets.model_dir()
     template_path = config.assets.chat_template()
@@ -41,6 +43,9 @@ def run(config_path, output, *, checkpoint=None, experiment_id=None, reference_m
         raise ValueError("use the authorized local Base model directory")
     if output.suffix != ".jsonl" or output.exists() or manifest_path.exists():
         raise ValueError("use a new private .jsonl output path")
+    if audit_output is not None and (audit_output.suffix != ".jsonl" or audit_output.exists()
+                                     or audit_output.resolve() == output.resolve()):
+        raise ValueError("use a separate new private .jsonl audit path")
     weights = sorted(path for path in model_path.glob("*.safetensors") if path.is_file() and path.stat().st_size)
     if not weights or json.loads((model_path / "config.json").read_text(encoding="utf-8"))["model_type"] != "qwen3":
         raise ValueError("expected Qwen3 safetensors weights")
@@ -101,7 +106,8 @@ def run(config_path, output, *, checkpoint=None, experiment_id=None, reference_m
     settings = config.decoding
     max_model_len = max(len(prompt["prompt_token_ids"]) for prompt in prompts) + settings.max_new_tokens
     eos = json.loads((model_path / "generation_config.json").read_text(encoding="utf-8")).get("eos_token_id")
-    stop_ids = [eos] if isinstance(eos, int) else list(eos or [])
+    base_eos_ids = [eos] if isinstance(eos, int) else list(eos or [])
+    stop_ids = base_eos_ids.copy()
     for token_id in (tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")):
         if token_id is not None and token_id != tokenizer.unk_token_id and token_id not in stop_ids:
             stop_ids.append(token_id)
@@ -117,27 +123,54 @@ def run(config_path, output, *, checkpoint=None, experiment_id=None, reference_m
     finish_counts = Counter()
     lengths = []
     generation_seconds = 0.0
+    total = min(8, len(prompts)) if pilot_first_eight else len(prompts)
+    generation_stages = []
 
-    def predictions():
+    def predictions(audit_stream):
         nonlocal generation_seconds
-        for start, stop in ((0, 8), (8, len(prompts))):
+        for start, stop in ((0, min(8, total)), (8, total)):
+            if start >= stop:
+                continue
             before = time.perf_counter()
             outputs = engine.generate(prompts[start:stop], sampling, use_tqdm=True)
-            generation_seconds += time.perf_counter() - before
-            for index, (_, response) in enumerate(zip(prompts[start:stop], outputs, strict=True), start=start):
+            elapsed = time.perf_counter() - before
+            generation_seconds += elapsed
+            stage_tokens = 0
+            for index, (prompt, response) in enumerate(zip(prompts[start:stop], outputs, strict=True), start=start):
                 candidate = response.outputs[0] if response.outputs else None
                 reason = candidate.finish_reason if candidate and candidate.finish_reason else "failed"
                 finish_counts[reason] += 1
                 if candidate is not None:
                     lengths.append(len(candidate.token_ids))
+                    stage_tokens += len(candidate.token_ids)
+                if audit_stream is not None:
+                    ids = list(candidate.token_ids) if candidate is not None else None
+                    audit = {"id": index, "row": index,
+                             "text": candidate.text if candidate is not None else None,
+                             "output_token_ids": ids,
+                             "generated_tokens": len(ids) if ids is not None else None,
+                             "prompt_tokens": len(prompt["prompt_token_ids"]),
+                             "finish_reason": candidate.finish_reason if candidate is not None else None,
+                             "engine_stop_reason": getattr(candidate, "stop_reason", None),
+                             "max_new_tokens": settings.max_new_tokens, "max_total_tokens": max_model_len}
+                    audit_stream.write(json.dumps(audit, ensure_ascii=False) + "\n")
                 yield {"row": index, "completion": candidate.text if reason in ("stop", "length") else None}
-            print(f"Completed {stop}/{len(prompts)} generations", flush=True)
+            if audit_stream is not None:
+                audit_stream.flush()
+            generation_stages.append({"row_start": start, "row_end_exclusive": stop,
+                                      "generated_tokens": stage_tokens, "seconds": elapsed})
+            print(f"Completed {stop}/{total} generations", flush=True)
 
-    _write_predictions(output, predictions())
+    if audit_output is not None:
+        audit_output.parent.mkdir(parents=True, exist_ok=True)
+    audit_context = audit_output.open("x", encoding="utf-8", newline="\n") if audit_output is not None else nullcontext()
+    with audit_context as audit_stream:
+        _write_predictions(output, predictions(audit_stream))
     report = {
-        "status": "LOCAL_METRIC_INPUT", "experiment_id": experiment_id or config.experiment_id,
+        "status": "DIAGNOSTIC_PILOT_ONLY" if pilot_first_eight else "LOCAL_METRIC_INPUT",
+        "experiment_id": experiment_id or config.experiment_id,
         "model": experiment_id or config.model_name, "base_model": config.model_name,
-        "rows": len(rows), "decoding": asdict(settings),
+        "rows": total, "decoding": asdict(settings),
         "backend": backend, "device": torch.cuda.get_device_name(), "torch": torch.__version__,
         "transformers": transformers.__version__, "vllm": vllm.__version__, "stop_token_ids": stop_ids,
         **asset_hashes, "finish_counts": dict(finish_counts), "output_tokens": output_lengths(lengths),
@@ -145,6 +178,19 @@ def run(config_path, output, *, checkpoint=None, experiment_id=None, reference_m
         "base_weights_sha256": asset_hashes["weights_sha256"], "weights_sha256": evaluated_weights,
         "predictions_sha256": _sha256(output),
     }
+    if audit_output is not None:
+        tokenizer_files = {name: _sha256(model_path / name)
+                           for name in ("tokenizer.json", "tokenizer_config.json", "merges.txt", "vocab.json")
+                           if (model_path / name).is_file()}
+        report["tokenizer_files_sha256"] = tokenizer_files
+        report["base_tokenizer_eos_token_id"] = tokenizer.eos_token_id
+        report["base_generation_config_eos_token_ids"] = base_eos_ids
+        report["effective_sampling"] = {"temperature": sampling.temperature, "ignore_eos": sampling.ignore_eos,
+                                        "min_tokens": sampling.min_tokens, "stop_strings": sampling.stop}
+        report["audit_output_sha256"] = _sha256(audit_output)
+        report["audit_token_semantics"] = "vLLM result token_ids exactly as returned, including any returned stop ID"
+        report["generation_stages"] = generation_stages
+        report["prompt_max_tokens_on_full_validation"] = max_model_len - settings.max_new_tokens
     with manifest_path.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
@@ -157,10 +203,14 @@ def main(argv=None):
     parser.add_argument("--checkpoint", type=Path, help="Local merged/full checkpoint from a verified course run")
     parser.add_argument("--experiment-id", help="Personal candidate ID, e.g. SC-L32-a")
     parser.add_argument("--reference-manifest", type=Path, help="Frozen E000 generation manifest")
+    parser.add_argument("--audit-output", type=Path, help="Write raw per-row token and stop records to a new private JSONL")
+    parser.add_argument("--pilot-first-eight", action="store_true",
+                        help="Generate the fixed first eight rows using full-validation context sizing")
     args = parser.parse_args(argv)
     try:
         run(args.config, args.output, checkpoint=args.checkpoint, experiment_id=args.experiment_id,
-            reference_manifest=args.reference_manifest)
+            reference_manifest=args.reference_manifest, audit_output=args.audit_output,
+            pilot_first_eight=args.pilot_first_eight)
     except Exception as error:
         parser.exit(1, f"E000 generation failed ({type(error).__name__}). Check the authorized runtime and assets.\n")
 

@@ -18,3 +18,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Run offline unit tests
         run: python -m unittest discover -s tests -v
+      - name: Validate isolated Windows SSH configuration
+        if: runner.os == 'Windows' && matrix.python == '3.12'
+        shell: pwsh
+        run: ./tests/test_ssh_setup.ps1

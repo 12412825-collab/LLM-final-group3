@@ -63,7 +63,8 @@ class SprintMetricsTest(unittest.TestCase):
             engine_class = Mock()
             reply = SimpleNamespace(outputs=[SimpleNamespace(finish_reason="length", text="4", token_ids=[2])])
             engine_class.return_value.generate.side_effect = lambda prompts, *args, **kwargs: [reply] * len(prompts)
-            mock_modules = {"vllm": SimpleNamespace(__version__="mock", LLM=engine_class, SamplingParams=Mock()),
+            mock_modules = {"vllm": SimpleNamespace(__version__="mock", LLM=engine_class, SamplingParams=Mock(
+                                return_value=SimpleNamespace(temperature=0.0, ignore_eos=False, min_tokens=0, stop=[]))),
                             "torch": SimpleNamespace(__version__="mock", cuda=cuda),
                             "transformers": SimpleNamespace(__version__="mock", AutoTokenizer=tokenizer_class)}
             with patch.dict(os.environ, env), patch.dict(sys.modules, mock_modules):
@@ -84,6 +85,19 @@ class SprintMetricsTest(unittest.TestCase):
                 self.assertEqual(result["overall"]["correct"], 1000)
                 self.assertEqual(engine_class.call_args.kwargs["model"], str(candidate))
                 self.assertEqual(engine_class.call_args.kwargs["tokenizer"], str(base))
+                engine_class.return_value.generate.reset_mock()
+                pilot, raw = root / "pilot.jsonl", root / "pilot.raw.jsonl"
+                run(config, pilot, checkpoint=candidate, experiment_id="SC-F-a",
+                    reference_manifest=root / "base.generation.json", audit_output=raw, pilot_first_eight=True)
+                report = json.loads(pilot.with_suffix(".generation.json").read_text(encoding="utf-8"))
+                rows = [json.loads(line) for line in raw.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(report["status"], "DIAGNOSTIC_PILOT_ONLY")
+                self.assertEqual(report["rows"], 8)
+                self.assertEqual(report["backend"]["max_model_len"], 9014)
+                self.assertEqual(report["audit_output_sha256"], digest(raw))
+                self.assertEqual([row["id"] for row in rows], list(range(8)))
+                self.assertTrue(all(row["output_token_ids"] == [2] for row in rows))
+                engine_class.return_value.generate.assert_called_once()
                 template.write_text("different template", encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "differs"):
                     run(config, root / "mismatch.jsonl", checkpoint=candidate, experiment_id="SC-F-b",
