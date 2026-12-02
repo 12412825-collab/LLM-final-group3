@@ -34,7 +34,8 @@ RELATION_ALIASES = {
 
 def family(case):
     spec = case["verification_spec"]
-    original = spec.get("question_model", {}).get("family") or spec["kind"]
+    original = (spec.get("question_model", {}).get("family") or spec.get("model", {}).get("family")
+                or spec.get("relation", {}).get("family") or spec["kind"])
     return RELATION_ALIASES.get(original, original)
 
 
@@ -216,7 +217,7 @@ def core_candidate(case, index):
             or sc_data._warc_record_key(case["source"].get("warc_id")) != index["warc_key"]):
         raise ValueError(f"casebook source failed archive replay for {case['candidate_id']}")
     return {**index, "id": case["candidate_id"], "live": True, "question": case["question"]["text"],
-            "parent_id": case.get("parent_id"), "structure": family(case)}
+            "parent_id": case.get("parent_id"), "structure": case["verification_spec"].get("relation", {}).get("structure_key", family(case))}
 
 
 def cases_by_id(paths, *, allow_reaudit=False):
@@ -241,8 +242,10 @@ def cases_by_id(paths, *, allow_reaudit=False):
 def validate_case(case, strong_check):
     original = case["source_original_text"]
     reasons = []
-    for part in ("question", "source_answer"):
-        reasons.extend(f"{part}:{reason}" for reason in check_projection(case.get(part, {}), original))
+    kind = case["verification_spec"]["kind"]
+    if kind not in {"question_only_ir_v2", "source-construction-v2"}:
+        for part in ("question", "source_answer"):
+            reasons.extend(f"{part}:{reason}" for reason in check_projection(case.get(part, {}), original))
     if case["automated_review"].get("is_human") is not False:
         reasons.append("UNATTESTED_AUTOMATIC_ORIGIN")
     if CONTROL.search(case["question"]["text"]):
@@ -253,30 +256,33 @@ def validate_case(case, strong_check):
         reasons.append("EXISTING_DEV_HOLDOUT")
     if case.get("usage", {}).get("existing_full_d0_source_exclusion_applies"):
         reasons.append("EXISTING_D0_HOLDOUT")
-    verdict = verify(case["verification_spec"], original, case["question"]["spans"])
-    if verdict.get("decision") != "AUTO_VERIFIED" or verdict.get("spec_sha256") != case["verification"].get("spec_sha256"):
-        reasons.append("MATH_SOLVER_REPLAY_FAILED")
-    if str(verdict.get("source_reference_value")) != str(case["source_answer"].get("normalized_value")):
-        reasons.append("REFERENCE_REPLAY_MISMATCH")
-    supported_spans = case["verification_spec"].get("source_reference_spans")
-    if supported_spans is not None:
-        published_spans = case["source_answer"].get("spans", [])
-        if len(published_spans) != 1 or published_spans[0] not in supported_spans:
-            reasons.append("EXPORTED_ANSWER_SPAN_DIFFERS_FROM_REPLAY")
+    if kind not in {"question_only_ir_v2", "source-construction-v2"}:
+        verdict = verify(case["verification_spec"], original, case["question"]["spans"])
+        if verdict.get("decision") != "AUTO_VERIFIED" or verdict.get("spec_sha256") != case["verification"].get("spec_sha256"):
+            reasons.append("MATH_SOLVER_REPLAY_FAILED")
+        if str(verdict.get("source_reference_value")) != str(case["source_answer"].get("normalized_value")):
+            reasons.append("REFERENCE_REPLAY_MISMATCH")
+        supported_spans = case["verification_spec"].get("source_reference_spans")
+        if supported_spans is not None:
+            published_spans = case["source_answer"].get("spans", [])
+            if len(published_spans) != 1 or published_spans[0] not in supported_spans:
+                reasons.append("EXPORTED_ANSWER_SPAN_DIFFERS_FROM_REPLAY")
     reasons.extend(strong_check(case))
     return sorted(set(reasons))
 
 
-def attach_dataset(case, group_id, source, short_only):
+def attach_dataset(case, group_id, source, short_only, version=VERSION):
     question = case["question"]["text"].strip()
     target = str(case["source_answer"]["normalized_value"]).strip()
-    answer_type = "ordered_tuple" if re.fullmatch(r"-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?)+", target) else "numeric"
+    number = r"-?\d+(?:\.\d+|/[1-9]\d*)?"
+    answer_type = "ordered_tuple" if re.fullmatch(rf"{number}(?:,{number})+", target) else "numeric"
     if answer_type == "ordered_tuple":
         target = f"({target})"
     treatment = {
         "candidate_id": case["candidate_id"], "split": "train", "group_id": group_id,
         "document_id": source["archive_id"], "answer": target, "answer_type": answer_type, "review_origin": "automated",
-        "target_origin": "certified_course_source_projection", "dataset_version": VERSION,
+        "target_origin": ("certified_course_source_constructed_relation" if case["verification_spec"]["kind"] == "source-construction-v2"
+                          else "certified_course_source_projection"), "dataset_version": version,
         "family": family(case), "narrow_structure_key": family(case),
     }
     short_messages = [{"role": "user", "content": question}, {"role": "assistant", "content": f"\\boxed{{{target}}}"}]
@@ -285,7 +291,12 @@ def attach_dataset(case, group_id, source, short_only):
         return short, None, [], []
     errors = check_projection(case["solution"], source["source_text"])
     raw_proof = case["solution"]["text"]
-    reasoning, transforms = compact_source_solution(raw_proof)
+    if case["verification_spec"]["kind"] in {"question_only_ir_v2", "source-construction-v2"}:
+        reasoning, transforms = raw_proof.strip(), []
+        if re.search(r"\\(?:boxed|fbox)\s*\{", reasoning):
+            errors.append("REDUNDANT_BOXED_TARGET_IN_PROOF")
+    else:
+        reasoning, transforms = compact_source_solution(raw_proof)
     if errors or not reasoning or CONTROL.search(raw_proof) or not proof_checks(case, reasoning):
         return {**short, "variant": "short_only"}, None, transforms, ["COT_COMPACTION_REPLAY_FAILED"]
     # Keep only verified source reasoning, plus the same formatting wrapper as D1.
@@ -296,6 +307,13 @@ def attach_dataset(case, group_id, source, short_only):
 def assemble(args, strong_check):
     archive_hash = sft._approval(args.approval)["archive_sha256"]
     history, protection_receipts = load_protections(archive_hash, args.d0, args.reviewed, args.shadow)
+    version = getattr(args, "version", VERSION)
+    for path in getattr(args, "reserved", []):
+        protection_receipts[f"assessment-reserve/{path.name}"] = sha_file(path)
+        for row in rows(path):
+            history.append({**row, "id": f"evaluation-reserve/{row['candidate_id']}", "pool": "evaluation-reserve",
+                            "split": "dev", "ordinal": row["archive_row"], "protected": True,
+                            "warc_capture_sha256": sha_text(sc_data._warc_record_key(row["warc_id"]))})
     historical_qa = list(rows(args.legacy_ledger))
     historic_conflict = [row for row in historical_qa if row["primary_reject_reason"] == "EXACT_QUESTION_ANSWER_CONFLICT"]
     if len(historical_qa) != 408 or len(historic_conflict) != 4 or {row["archive_sha256"] for row in historical_qa} != {archive_hash}:
@@ -386,7 +404,7 @@ def assemble(args, strong_check):
             if not blocking_reasons:
                 source = index[candidate_ordinal(case)]
                 short_only = case["usage"].get("source_cot_supported") is not True
-                short, cot, transforms, compact_flags = attach_dataset(case, group["group_id"], source, short_only)
+                short, cot, transforms, compact_flags = attach_dataset(case, group["group_id"], source, short_only, version)
                 short_only = cot is None
                 reasons = sorted(set(reasons) | set(compact_flags))
                 result["short-only" if short_only else "D1.paired"].append(short)
@@ -429,7 +447,7 @@ def assemble(args, strong_check):
                                for ordinal, item in sorted(index.items())],
     }
     summary = {
-        "version": VERSION, "status": "SOURCE_AND_PROTECTION_AUDITED_PENDING_REAL_LABEL_RECEIPT",
+        "version": version, "status": "SOURCE_AND_PROTECTION_AUDITED_PENDING_REAL_LABEL_RECEIPT",
         "formal_training_release": False, "course": course_receipt, "protection_receipts": protection_receipts,
         "review_input_hashes": [sha_file(path) for path in args.review_ledger],
         "casebook_input_hashes": [sha_file(path) for path in args.casebook],
@@ -474,12 +492,20 @@ def main(argv=None):
         parser.add_argument(f"--{value}", type=Path, required=True)
     for value in ("d0", "reviewed", "casebook", "review-ledger"):
         parser.add_argument(f"--{value}", type=Path, action="append", required=True)
+    parser.add_argument("--version", default=VERSION)
+    parser.add_argument("--reserved", type=Path, action="append", default=[])
     args = parser.parse_args(argv)
     summary = assemble(args, strong_check)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
 def strong_check(case):
+    if case["verification_spec"]["kind"] == "question_only_ir_v2":
+        from sta324_checks.v2_source_review import replay_case
+        return replay_case(case)
+    if case["verification_spec"]["kind"] == "source-construction-v2":
+        from sta324_checks.source_construction import replay_case
+        return replay_case(case)
     if "legacy_replay" in case:
         from sta324_checks.legacy_replay import strong_check as replay_legacy
         return replay_legacy(case)
@@ -496,6 +522,8 @@ def strong_check(case):
 
 
 def proof_checks(case, proof):
+    if case["verification_spec"]["kind"] in {"question_only_ir_v2", "source-construction-v2"}:
+        return proof == case["solution"]["text"].strip() and not strong_check(case)
     if legacy := case.get("legacy_replay"):
         from sta324_checks.legacy_replay import validate_source_proof
         model = legacy["question_model"]
