@@ -17,6 +17,55 @@ sys.modules[SPEC.name] = runner
 SPEC.loader.exec_module(runner)
 
 
+class SFTObjectiveTests(unittest.TestCase):
+    def test_reasoning_weights_use_one_optimizer_step_denominator(self):
+        import torch
+
+        ratio = runner.parse_reasoning_weight("89/1697")
+        x = torch.tensor([2., 3., 5., 7.], requires_grad=True)
+        first = runner.Example((0, 1, 2), (-100, 1, 2), (0,), 2,
+                               (runner.MASK, runner.REASONING, runner.ANSWER))
+        second = runner.Example((0, 3, 4), (-100, 3, 4), (0,), 2,
+                                (runner.MASK, runner.REASONING, runner.REASONING))
+        denominator = runner.effective_weight_ticks((row for row in (first, second)), ratio)
+        self.assertEqual(denominator, 3 * 89 + 1697)
+        first_loss = runner.weighted_objective_sum(x[:2], torch.tensor(first.target_kinds[1:]), ratio)
+        second_loss = runner.weighted_objective_sum(x[2:], torch.tensor(second.target_kinds[1:]), ratio)
+        (first_loss / denominator).backward()
+        (second_loss / denominator).backward()
+        expected = torch.tensor([89, 1697, 89, 89]) / denominator
+        torch.testing.assert_close(x.grad, expected)
+        self.assertAlmostEqual((first_loss + second_loss).item() / denominator,
+                               (x.detach() * expected).sum().item(), places=6)
+
+    def test_one_pass_does_not_repeat_and_keeps_final_partial_accumulation(self):
+        examples = [runner.Example((0, 1), (-100, 1), (0,), 1)] * 5
+        shared = {"assistant_token_budget": 8, "micro_batch_size": 1, "gradient_accumulation": 2,
+                  "budget_tolerance_fraction": 0.1, "profile_steps": 1}
+        steps, tokens = runner.plan_batches(examples, shared, 42, False, one_pass=True)
+        self.assertEqual(tokens, 5)
+        self.assertEqual(sorted(index for step in steps for batch in step for index in batch), list(range(5)))
+        self.assertEqual([len(step) for step in steps], [2, 2, 1])
+        with self.assertRaisesRegex(ValueError, "ceiling"):
+            runner.plan_batches(examples, {**shared, "assistant_token_budget": 4}, 42, False, one_pass=True)
+
+    def test_reasoning_weight_matches_the_pinned_c5_denominator(self):
+        counts = ((216, 17), (535, 17), (337, 19), (368, 19), (241, 17))
+        ratio = runner.parse_reasoning_weight("89/1697")
+        ticks = []
+        from types import SimpleNamespace
+
+        for reasoning, other in counts:
+            sample = SimpleNamespace(assistant_tokens=reasoning + other,
+                                     target_kinds=(runner.REASONING,) * reasoning + (runner.ANSWER,) * other)
+            ticks.append(runner.effective_weight_ticks(iter((sample,)), ratio))
+        self.assertEqual(sum(reasoning for reasoning, _ in counts), 1697)
+        self.assertEqual(sum(other for _, other in counts), 89)
+        self.assertEqual(ticks, [48073, 76464, 62236, 64995, 50298])
+        self.assertEqual(sum(ticks), 178 * ratio.denominator)
+        self.assertTrue(all(x > 0 for x in ticks))
+
+
 class SFTGateTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -31,6 +80,33 @@ class SFTGateTests(unittest.TestCase):
             splits[name] = {"rows": 1, "sha256": runner.sha(path)}
         runner.write_object(self.root / "manifest.json", {"schema_version": 1, "scope": runner.TOY,
                                                            "source_sha256": "1" * 64, "splits": splits})
+
+    def test_continuation_verifies_same_base_and_exact_independently_reloaded_parent(self):
+        artifact = self.root / runner.MODEL_NAME
+        artifact.mkdir()
+        template = artifact / "chat_template.jinja"
+        weights = artifact / "model.safetensors"
+        template.write_bytes(b"synthetic course template")
+        weights.write_bytes(b"synthetic weight bytes")
+        base = {"base_id": runner.BASE_ID, "template_sha256": runner.sha(template)}
+        course = {"archive_sha256": "a" * 64}
+        manifest_path = self.root / "run_manifest.json"
+        runner.write_object(manifest_path, {
+            "status": "PASS", "scope": "LOCAL_METRIC", "experiment_id": "SC-S1-clean", "model": base,
+            "data": {**course, "status": "DATA_PROVENANCE_VERIFIED", "prepared_manifest_sha256": "b" * 64},
+            "export": {
+                "independent_process": True, "cpu_reload": True,
+                "artifact_files": {f"{runner.MODEL_NAME}/{p.name}": runner.sha(p) for p in (weights, template)},
+            },
+        })
+        manifest_hash = runner.sha(manifest_path)
+        path, evidence = runner.verify_initial_checkpoint(self.root, manifest_hash, base, course)
+        self.assertEqual((path, evidence["weights_sha256"]), (artifact, runner.sha(weights)))
+        with self.assertRaisesRegex(ValueError, "same-course"):
+            runner.verify_initial_checkpoint(self.root, manifest_hash, base, {"archive_sha256": "c" * 64})
+        weights.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "files differ"):
+            runner.verify_initial_checkpoint(self.root, manifest_hash, base, course)
 
     def rows(self):
         train = {"id": "test-a", "source_doc_id": "doc-a", "cluster_id": "a" * 64,

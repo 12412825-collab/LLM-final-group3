@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -206,6 +207,31 @@ def verify_base(model_dir, template_path, approval_path):
             "approval_sha256": sha(approval_path), "template_sha256": approval["template_sha256"]}
 
 
+def verify_initial_checkpoint(run, expected, base, data):
+    if not verified_hash(expected):
+        raise ValueError("continuation requires the exact parent training manifest SHA-256")
+    manifest_path = run / "run_manifest.json"
+    if sha(manifest_path) != expected:
+        raise ValueError("continuation parent manifest differs from its pinned SHA-256")
+    manifest = read_object(manifest_path)
+    if (manifest.get("status") != "PASS" or manifest.get("scope") != "LOCAL_METRIC"
+            or manifest["model"] != base or manifest["data"].get("status") != "DATA_PROVENANCE_VERIFIED"
+            or manifest["data"].get("archive_sha256") != data.get("archive_sha256")
+            or not manifest["export"].get("independent_process") or not manifest["export"].get("cpu_reload")):
+        raise ValueError("continuation requires a verified same-Base, same-course export with independent CPU reload")
+    artifact = run / MODEL_NAME
+    expected_artifact = {key: value for key, value in manifest["export"]["artifact_files"].items()
+                         if key.startswith(MODEL_NAME + "/")}
+    observed_artifact = {path.relative_to(run).as_posix(): sha(path) for path in artifact.rglob("*")
+                         if path.is_file() and not path.is_symlink()}
+    if (expected_artifact != observed_artifact or f"{MODEL_NAME}/model.safetensors" not in observed_artifact
+            or observed_artifact.get(f"{MODEL_NAME}/chat_template.jinja") != base["template_sha256"]):
+        raise ValueError("continuation parent files differ from independently reloaded export")
+    return artifact, {"experiment_id": manifest["experiment_id"], "manifest_sha256": expected,
+                      "weights_sha256": observed_artifact[f"{MODEL_NAME}/model.safetensors"],
+                      "prepared_manifest_sha256": manifest["data"]["prepared_manifest_sha256"]}
+
+
 @dataclass(frozen=True)
 class Example:
     input_ids: tuple
@@ -377,7 +403,9 @@ def solo_release_binding(data, model_info, style, *, plan_only):
             "release_tokenizer_mismatch_files": mismatches, "release_template_match": same_template}
 
 
-def plan_batches(examples, shared, seed, profile):
+def plan_batches(examples, shared, seed, profile, *, one_pass=False):
+    if one_pass and profile:
+        raise ValueError("one-pass exposure is distinct from a fixed-step profile")
     rng = random.Random(seed)
     budget = shared["assistant_token_budget"]
     batch_width = shared["micro_batch_size"]
@@ -400,6 +428,8 @@ def plan_batches(examples, shared, seed, profile):
         for index in indices:
             cost = examples[index].assistant_tokens
             if not profile and used + cost > budget:
+                if one_pass:
+                    raise ValueError("the assistant-token ceiling cannot fit the requested one-pass exposure")
                 if budget - used > budget * shared["budget_tolerance_fraction"] or not used:
                     raise ValueError("assistant-token budget cannot be matched without truncating an example")
                 return append_pending()
@@ -413,6 +443,8 @@ def plan_batches(examples, shared, seed, profile):
                 step.clear()
                 if profile and len(steps) == shared["profile_steps"]:
                     return steps, used
+        if one_pass:
+            return append_pending()
 
 
 def batch_tensors(torch, examples, pad_id, device):
@@ -425,8 +457,36 @@ def batch_tensors(torch, examples, pad_id, device):
             (("input_ids", input_ids), ("attention_mask", attention), ("labels", labels))}
 
 
+def parse_reasoning_weight(value):
+    try:
+        ratio = Fraction(value)
+    except (ValueError, ZeroDivisionError, TypeError) as error:
+        raise ValueError("reasoning weight must be a positive rational at most 1") from error
+    if not 0 < ratio <= 1:
+        raise ValueError("reasoning weight must be a positive rational at most 1")
+    return ratio
+
+
+def effective_weight_ticks(samples, ratio):
+    ticks = 0
+    for sample in samples:
+        reasoning = sample.target_kinds.count(REASONING)
+        if not 0 <= reasoning <= sample.assistant_tokens:
+            raise ValueError("reasoning targets exceed shifted assistant labels")
+        ticks += reasoning * ratio.numerator + (sample.assistant_tokens - reasoning) * ratio.denominator
+    if ticks <= 0:
+        raise ValueError("each optimizer step needs positive total effective supervision")
+    return ticks
+
+
+def weighted_objective_sum(objective, kinds, ratio):
+    reasoning = kinds.eq(REASONING)
+    return objective[reasoning].sum() * ratio.numerator + objective[~reasoning].sum() * ratio.denominator
+
+
 def train_model(torch, model, examples, steps, tokenizer, settings, learning_rate, device, precision, *,
-                audit_loss=False, audit_update_step=None, checkpoint=None, end_supervision="template"):
+                audit_loss=False, audit_update_step=None, checkpoint=None, end_supervision="template",
+                reasoning_weight=1):
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=settings["weight_decay"], foreach=False)
     warmup = math.ceil(settings["warmup_fraction"] * len(steps))
@@ -442,14 +502,20 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
     loss_tokens_sum = 0
     gradient_norms = []
     losses = []
+    objective_steps = []
+    ratio = parse_reasoning_weight(reasoning_weight)
+    weighted = ratio != 1
     marginal = end_supervision == "dual-stop"
-    loss_audit = LossAudit() if audit_loss or marginal else None
+    loss_audit = LossAudit() if audit_loss or marginal or weighted else None
     stop_ids = configured_stop_ids(tokenizer) if loss_audit is not None else ()
     update_audit = None
     checkpoint_seconds = 0.0
     for step_index, batches in enumerate(steps, 1):
         batch_examples = [[examples[index] for index in batch] for batch in batches]
         step_tokens = sum(sample.assistant_tokens for batch in batch_examples for sample in batch)
+        step_ticks = (effective_weight_ticks((sample for batch in batch_examples for sample in batch), ratio)
+                      if weighted else step_tokens)
+        step_objective = 0.0
         optimizer.param_groups[0]["lr"] = learning_rate * min(1.0, step_index / max(warmup, 1))
         optimizer.zero_grad(set_to_none=True)
         for examples_in_batch in batch_examples:
@@ -470,11 +536,16 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
                 classified = shifted_objective(torch, output.logits, examples_in_batch, tensors, stop_ids,
                                                marginal=marginal)
                 loss = classified[1].mean()
+                if weighted:
+                    weighted_sum = weighted_objective_sum(classified[1], classified[2], ratio)
                 loss_audit.update(classified, examples_in_batch, tensors)
                 del output, classified
             if not torch.isfinite(loss).item():
                 raise RuntimeError("nonfinite training loss")
-            scale.scale(loss * (actual_tokens / step_tokens)).backward()
+            backward_loss = weighted_sum / step_ticks if weighted else loss * (actual_tokens / step_tokens)
+            scale.scale(backward_loss).backward()
+            if audit_loss or weighted:
+                step_objective += float(backward_loss.detach().item())
             losses.append((float(loss.detach().item()), actual_tokens))
         scale.unscale_(optimizer)
         gradient = torch.nn.utils.clip_grad_norm_(trainable, settings["max_grad_norm"], error_if_nonfinite=True,
@@ -482,6 +553,12 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
         gradient_norms.append(float(gradient.item()))
         if gradient_norms[-1] == 0:
             raise RuntimeError("zero aggregate gradient")
+        if audit_loss or weighted:
+            objective_steps.append({"optimizer_step": step_index, "assistant_loss_tokens": step_tokens,
+                                    "effective_token_weight_sum": step_ticks / ratio.denominator,
+                                    "normalized_training_objective": step_objective,
+                                    "pre_clip_gradient_l2": gradient_norms[-1],
+                                    "learning_rate": optimizer.param_groups[0]["lr"]})
         snapshot = snapshot_parameters(trainable) if step_index == audit_update_step else None
         scale.step(optimizer)
         scale.update()
@@ -499,6 +576,12 @@ def train_model(torch, model, examples, steps, tokenizer, settings, learning_rat
             "checkpoint_callback_seconds": checkpoint_seconds,
             "training_excluding_checkpoint_callbacks_seconds": duration - checkpoint_seconds,
             "train_loss_token_weighted": sum(loss * count for loss, count in losses) / loss_tokens_sum,
+            "training_objective": {
+                "reasoning_weight": str(ratio), "all_other_active_targets": 1,
+                "normalization": "total_effective_weight_per_optimizer_step",
+                "effective_token_weight_sum": sum(row["effective_token_weight_sum"] for row in objective_steps),
+                "steps": objective_steps,
+            } if objective_steps else None,
             "gradient_norm_min": min(gradient_norms), "gradient_norm_max": max(gradient_norms),
             "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
             "loss_audit": loss_audit.summary() if loss_audit is not None else None, "update_audit": update_audit}
@@ -650,13 +733,30 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
     end_supervision = getattr(args, "end_supervision", "template")
     data_kind = getattr(args, "data_kind", "prepared")
     release = solo_release_binding(data, model_info, style, plan_only=plan_only) if data_kind == "solo" else {}
+    manifest_experiment = getattr(args, "experiment_id", None) or candidate
+    if not re.fullmatch(r"SC-[A-Za-z0-9-]+", manifest_experiment):
+        raise ValueError("experiment ID must start with SC-")
+    initialization = base_dir
+    parent = getattr(args, "initial_checkpoint_run", None)
+    parent_sha = getattr(args, "initial_checkpoint_manifest_sha256", None)
+    if (parent is None) != (parent_sha is None):
+        raise ValueError("continuation requires a parent run and its pinned training manifest")
+    parent_binding = None
+    if parent is not None:
+        if toy or data_kind != "prepared" or config["candidates"][candidate]["method"] != "lora":
+            raise ValueError("checkpoint continuation uses LoRA on a verified prepared course split")
+        initialization, parent_binding = verify_initial_checkpoint(parent, parent_sha, model_info, data)
     splits, style_counts = select_answer_style(splits, style)
     encoded, retained, data_counts = encode_splits(splits, tokenizer, template, shared,
                                                    end_supervision=end_supervision)
     if release and not plan_only and any(info["excluded_overlength"] for info in data_counts.values()):
         raise ValueError("Solo training configuration would exclude rows from the frozen train/dev views")
     profile = toy or args.profile
-    steps, expected_tokens = plan_batches(encoded["train"], shared, seed, profile)
+    one_pass = getattr(args, "one_pass", False)
+    reasoning_weight = parse_reasoning_weight(getattr(args, "reasoning_weight", 1))
+    if one_pass and data_counts["train"]["excluded_overlength"]:
+        raise ValueError("one-pass exposure requires every frozen train row to fit")
+    steps, expected_tokens = plan_batches(encoded["train"], shared, seed, profile, one_pass=one_pass)
     audit_step = getattr(args, "audit_update_step", None)
     checkpoint_steps = set(getattr(args, "checkpoint_step", ()))
     stop_probe_limit = getattr(args, "stop_probe_limit", 0)
@@ -669,11 +769,14 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
             or (stop_probe_limit and not 1 <= stop_probe_cap <= shared["dev_max_new_tokens"])):
         raise ValueError("stop probe must be bounded by retained internal dev and its decode cap")
     architecture = {"answer_style": style, "train_styles": style_counts, "end_supervision": end_supervision,
+                     "reasoning_weight": str(reasoning_weight), "one_pass": one_pass,
                     "data_kind": data_kind,
                     "ordered_train_input_sha256": stable_hash([row["id"] for row in retained["train"]]),
                     "sample_exposure_order_sha256": stable_hash([
                         retained["train"][index]["id"] for step in steps for batch in step for index in batch
                     ])}
+    if parent_binding is not None:
+        architecture["initial_checkpoint"] = parent_binding
     data_report = {"prepared_manifest_sha256": data["prepared_manifest_sha256"], "source_sha256": data["source_sha256"],
                    "archive_sha256": data.get("archive_sha256"), "scope": data["scope"], "status": data.get("status"),
                    "splits": data["splits"], "rows": data_counts}
@@ -687,16 +790,21 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
                    "assistant_labels_sha256": label_hash(encoded["train"]),
                    "ordered_dev_ids_sha256": stable_hash([row["id"] for row in retained["dev"]]),
                    "training_examples_exposed": sum(len(batch) for step in steps for batch in step)}
+    if reasoning_weight != 1:
+        planned_weights = [effective_weight_ticks((encoded["train"][index] for batch in step for index in batch),
+                                                   reasoning_weight) for step in steps]
+        plan_report["planned_effective_weight"] = {"ticks_by_optimizer_step": planned_weights,
+                                                    "tick_denominator": reasoning_weight.denominator}
     if plan_only:
         out.mkdir(parents=True, exist_ok=False)
-        planned = {"status": "PLAN_ONLY", "scope": "LOCAL PLAN / NOT TRAINED", "experiment_id": candidate,
+        planned = {"status": "PLAN_ONLY", "scope": "LOCAL PLAN / NOT TRAINED", "experiment_id": manifest_experiment,
                    "git": source_identity, "config_sha256": sha(args.config), "model": model_info,
-                   "seed": seed, "mode": "profile" if profile else "budget", "shared": shared,
+                    "seed": seed, "mode": "profile" if profile else "one_pass" if one_pass else "budget", "shared": shared,
                    "architecture": architecture, "data": data_report, "optimizer_steps": len(steps), **plan_report}
         write_object(out / "plan_manifest.json", planned)
         return planned
     model = transformers.AutoModelForCausalLM.from_pretrained(
-        base_dir, local_files_only=True, trust_remote_code=False, use_safetensors=True, dtype=torch.float32,
+        initialization, local_files_only=True, trust_remote_code=False, use_safetensors=True, dtype=torch.float32,
     ).to(device)
     if model.config.model_type != "qwen3" or shared["max_sequence_length"] > model.config.max_position_embeddings:
         raise ValueError("local model must implement Qwen3 with sufficient context capacity")
@@ -756,7 +864,7 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
 
     if stop_probe_limit:
         with model.disable_adapter() if settings["method"] == "lora" else nullcontext():
-            run_checkpoint_probe(0, 0, model, "base")
+            run_checkpoint_probe(0, 0, model, "initial_checkpoint" if parent_binding else "base")
     if getattr(args, "base_dev", False):
         # A freshly initialized PEFT adapter is a no-op, but disable it explicitly for Base.
         with model.disable_adapter() if settings["method"] == "lora" else nullcontext():
@@ -785,9 +893,15 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
     report = train_model(torch, model, encoded["train"], steps, tokenizer, shared,
                          settings["learning_rate"], device, args.precision,
                          audit_loss=getattr(args, "audit_loss", False), audit_update_step=audit_step,
-                         checkpoint=save_checkpoint if checkpoint_steps else None, end_supervision=end_supervision)
+                         checkpoint=save_checkpoint if checkpoint_steps else None, end_supervision=end_supervision,
+                         reasoning_weight=reasoning_weight)
     if report["assistant_loss_tokens"] != expected_tokens:
         raise RuntimeError("actual supervision differs from the planned paired budget")
+    if reasoning_weight != 1:
+        actual = report["training_objective"]["steps"]
+        if len(actual) != len(planned_weights) or any(row["effective_token_weight_sum"] != ticks / reasoning_weight.denominator
+                                                     for row, ticks in zip(actual, planned_weights, strict=True)):
+            raise RuntimeError("actual weighted supervision differs from the frozen optimizer-step plan")
     fitted = fingerprint(torch, model, probe_ids)
     update = float((before - fitted).abs().max().item())
     if not update:
@@ -832,10 +946,11 @@ def run_candidate(args, config, shared, candidate, splits, data, model_info, bas
         except PackageNotFoundError:
             packages[name] = None
     scope = TOY if toy else "LOCAL_DIAGNOSTIC / NOT OFFICIAL" if data_kind == "d0" else "LOCAL_METRIC"
-    outcome = {"scope": scope, "status": "PASS", "experiment_id": candidate,
+    outcome = {"scope": scope, "status": "PASS", "experiment_id": manifest_experiment,
                "owner": os.environ.get("STA324_RUN_OWNER", "unspecified").strip() or "unspecified", "run_id": out.name, "git": source_identity, "started_at": started_at,
                "completed_at": datetime.now().astimezone().isoformat(), "runner_sha256": sha(Path(__file__)),
-               "config_sha256": sha(args.config), "seed": seed, "mode": "profile" if profile else "budget",
+               "config_sha256": sha(args.config), "seed": seed,
+               "mode": "profile" if profile else "one_pass" if one_pass else "budget",
                "model": model_info, "candidate": settings, "shared": shared,
                "architecture": {**architecture, "intermediate_checkpoints": intermediate}, "data": data_report,
                "runtime": {"device": str(device), "precision": args.precision, "cuda": torch.version.cuda,
@@ -913,13 +1028,18 @@ def main():
             for key in ("prepared", "model-dir", "template", "course-approval", "model-approval"):
                 command.add_argument(f"--{key}", type=Path, required=True)
             command.add_argument("--experiment", required=True, choices=EXPERIMENTS)
+            command.add_argument("--experiment-id", help="optional distinct SC-* receipt ID using the selected config profile")
+            command.add_argument("--initial-checkpoint-run", type=Path)
+            command.add_argument("--initial-checkpoint-manifest-sha256")
             command.add_argument("--device", required=True, choices=("cpu", "cuda"))
             command.add_argument("--precision", required=True, choices=("fp32", "bf16", "fp16"))
             command.add_argument("--profile", action="store_true")
+            command.add_argument("--one-pass", action="store_true", help="consume every frozen train example once")
             command.add_argument("--base-dev", action="store_true", help="score the untrained base on identical dev rows")
             command.add_argument("--answer-style", choices=("prepared", "short", "cot", "mix"), default="prepared")
             command.add_argument("--end-supervision", choices=("template", "dual-stop"), default="template")
             command.add_argument("--audit-loss", action="store_true", help="record actual shifted label masks and NLL by target kind")
+            command.add_argument("--reasoning-weight", default="1", help="positive rational up to 1, applied only to reasoning targets")
             command.add_argument("--audit-update-step", type=int, help="measure the exact delta of all trainable parameters once")
             command.add_argument("--checkpoint-step", type=int, action="append", default=[])
             command.add_argument("--stop-probe-limit", type=int, default=0)
