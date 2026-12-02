@@ -141,6 +141,55 @@ class RolloutLedgerTest(unittest.TestCase):
         self.assertEqual(terminal_box(r"Wrap $\boxed{\{4\}}$."), (True, r"\{4\}", "Wrap $", None))
         self.assertFalse(terminal_box(r"Escaped \\boxed{4}.")[0])
 
+    def test_exact_scalars_and_sentence_level_final_claims(self):
+        for text, gold, value, reason in (
+            ("The counters are combined. Therefore, the final answer is 812.", "812", 1, "correct"),
+            ("The result of the expression (23 + 4) / 10 is 2.7.", "27/10", 1, "correct"),
+            ("The result is -2.5e-1.", r"-25\%", 1, "correct"),
+            ("The result of the calculation 2 × 30 is 61.", "60", 0, "wrong_answer"),
+            ("We found the length to be 112.", "112", None, "missing_explicit_final"),
+            ("The answer is 23. Present the result as its own sentence.", "23", None, "text_after_final_claim"),
+            ("Answer: 17 kg.", "17", None, "unverifiable_prediction"),
+            ("Answer: 7/0.", "7", None, "unverifiable_prediction"),
+            ("Final answer: approximately 9/5.", "1.8", None, "inexact_or_conditional_final"),
+            (r"The answer is approximately \boxed{1.8}.", "1.8", None, "inexact_or_conditional_final"),
+            (r"If the counters repeat, the result is \boxed{8}.", "8", None, "inexact_or_conditional_final"),
+        ):
+            with self.subTest(text=text):
+                result = offline_reward({"answer": gold}, {"text": text, "finish": "eos"})
+                self.assertEqual((result.value, result.outcome), (value, reason))
+
+    def test_ordered_pairs_exact_components_and_no_type_coercion(self):
+        for text, gold, value, reason in (
+            (r"Answer: $\left(\frac{3}{2}, -0.75\right)$.", "(1.5,-3/4)", 1, "correct"),
+            (r"\boxed{(-0.75,1.5)}", "(1.5,-3/4)", 0, "wrong_answer"),
+            (r"\boxed{(1.5,-3/4)}", "1.5", None, "answer_type_mismatch"),
+            (r"Answer: \{1.5,-3/4\}.", "(1.5,-3/4)", None, "unverifiable_prediction"),
+            ("Answer: (1,2,3).", "(1,2)", None, "unverifiable_prediction"),
+            ("Answer: (1, 2/0).", "(1,2)", None, "unverifiable_prediction"),
+            ("Answer: 1,234.", "1234", 1, "correct"),
+            ("Answer: (1,234).", "(1,234)", 1, "correct"),
+        ):
+            with self.subTest(text=text):
+                result = offline_reward({"answer": gold}, {"text": text, "finish": "eos"})
+                self.assertEqual((result.value, result.outcome), (value, reason))
+
+    def test_conflicts_and_unreliable_references_are_isolated(self):
+        for text, gold, reason in (
+            (r"Answer: 21. Thus, the conclusion is \boxed{18}.", "18", "conflicting_finals"),
+            (r"Answer: 21 or $\boxed{18}$.", "18", "conflicting_finals"),
+            ("Answer: 21. Actually, the answer is 18.", "18", "conflicting_finals"),
+            ("Final answer: either (2, 1) or (1, 2).", "(1,2)", "conflicting_finals"),
+            ("9 or 10", "9", "conflicting_finals"),
+            ("Answer: 7; Final answer: 9.", "9", "conflicting_finals"),
+            ("Answer: 19.", r"\boxed{3} \boxed{19}", "unverifiable_reference"),
+            ("Answer: 19.", " ", "missing_reference"),
+        ):
+            with self.subTest(text=text):
+                result = offline_reward({"answer": gold}, {"text": text, "finish": "eos"})
+                self.assertIsNone(result.value)
+                self.assertEqual(result.outcome, reason)
+
     def test_online_hook_authorizes_each_trajectory_once_and_refuses_foreign_prompt(self):
         with RolloutStore(self.db, contract(attempts=2, budget=8)) as store:
             trajectory = iter([([1, 3], RIGHT), ([1, 5], WRONG)])

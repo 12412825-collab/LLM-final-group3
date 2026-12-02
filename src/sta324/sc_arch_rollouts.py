@@ -10,14 +10,28 @@ import sqlite3
 import unicodedata
 
 from . import evaluation
-from .evaluation import UNANSWERABLE_REFERENCE, _last_box, _normalized, _number
+from .evaluation import UNANSWERABLE_REFERENCE, _normalized, _number
 from .sc_sampling import _explicit_answer
 
 
-REWARD_VERSION = "strict-terminal-binary-math-v4"
+REWARD_VERSION = "strict-terminal-binary-math-v5"
 MAX_ATTEMPTS = 8
 MAX_UPDATES = 20
 ROLE_TOKEN = re.compile(r"<\|[^<>\n]*\|>")
+_CLAUSE_BOUNDARY = re.compile(r"(?<=[.!?。！？])\s+|\s*[;；]\s*|\n+")
+_RESULT_CLAIM = re.compile(
+    r"^(?:(?:therefore|thus|hence|so)[, \t]+)?(?:the[ \t]+)?(?:final[ \t]+)?result"
+    r"(?:[ \t]+of[ \t]+(?:the[ \t]+)?(?:expression|calculation)[ \t]+[-+−0-9.,()*/×÷^ \t]+)?"
+    r"[ \t]*(?::|=|\bis\b)[ \t]*(.*)$", re.IGNORECASE | re.ASCII,
+)
+_INEXACT_CLAIM = re.compile(
+    r"\b(?:if|unless|assuming|approximately|roughly|about|maybe|perhaps|except)\b"
+    r"|\b(?:answer|result)\s+(?:is\s+not|isn['’]t|might\s+be|could\s+be)\b"
+    r"|\b(?:incorrect|wrong|tentative)\s+(?:answer|result)\b|[≈≃]", re.IGNORECASE,
+)
+_ALTERNATIVE = re.compile(r"\s+(?:or|and)\s+", re.IGNORECASE)
+_CORRECTION_LEAD = re.compile(r"^(?:actually|finally|however|instead)[, \t]+", re.IGNORECASE)
+_BEFORE_BOX_ALTERNATIVE = re.compile(r"\s+(?:or|and|but|then|versus)\s*[$*]*\s*$", re.IGNORECASE)
 
 
 def digest(value):
@@ -44,11 +58,25 @@ class Reward:
 def canonical_answer(text):
     if not isinstance(text, str) or not text.strip():
         return None
-    candidate = _normalized(text)
+    candidate = _normalized(text.strip().removesuffix(".").removesuffix("。"))
     if candidate == UNANSWERABLE_REFERENCE:
         return ("literal_none", None)
-    numeric = _number(candidate)
-    return ("numeric", numeric) if numeric is not None else None
+    numeric = exact_scalar(candidate)
+    if numeric is not None:
+        return ("numeric", numeric)
+    pair = re.fullmatch(r"\(([^,]+),([^,]+)\)|\\left\s*\(([^,]+),([^,]+)\\right\s*\)", candidate)
+    if pair:
+        left, right = pair.groups()[:2] if pair[1] is not None else pair.groups()[2:]
+        values = (exact_scalar(left), exact_scalar(right))
+        if None not in values:
+            return ("ordered_pair", values)
+    return None
+
+
+def exact_scalar(text):
+    percent = re.fullmatch(r"(.+?)\s*\\?%", text.strip())
+    value = _number(percent[1] if percent else text)
+    return value / 100 if value is not None and percent else value
 
 
 def terminal_box(line):
@@ -84,35 +112,64 @@ def terminal_box(line):
     return True, answer or None, prefix, None
 
 
+def declared_answer(clause):
+    clause = _CORRECTION_LEAD.sub("", clause, count=1)
+    boxed, answer, prefix, failure = terminal_box(clause)
+    if boxed:
+        if failure is None and _INEXACT_CLAIM.search(prefix):
+            failure = "inexact_or_conditional_final"
+        marker = evaluation._ANSWER.match(prefix)
+        if failure is None and marker and (separator := _BEFORE_BOX_ALTERNATIVE.search(prefix, marker.end())):
+            previous = re.sub(r"^either\s+", "", prefix[marker.end():separator.start()], flags=re.IGNORECASE)
+            typed = canonical_answer(previous)
+            if typed is not None and typed != canonical_answer(answer):
+                failure = "conflicting_finals"
+        return "box", answer, prefix, failure
+    found, answer = _explicit_answer(clause)
+    if not found and (result := _RESULT_CLAIM.fullmatch(clause)):
+        found, answer = True, result[1].strip() or None
+    alternatives = _ALTERNATIVE.split(re.sub(r"^either\s+", "", answer or clause, flags=re.IGNORECASE))
+    if len(alternatives) > 1 and all(canonical_answer(value) is not None for value in alternatives):
+        return "claim", None, "", "conflicting_finals"
+    if found and answer and _INEXACT_CLAIM.search(answer):
+        return "claim", None, "", "inexact_or_conditional_final"
+    return "claim" if found else None, answer, "", None
+
+
 def terminal_answer(text):
     head, separator, final = text.rpartition("</think>")
     if "<think>" in final or head.count("<think>") > 1 or "</think>" in head:
         return None, "", "unfinished_thinking"
-    lines = [line.strip() for line in final.splitlines() if line.strip()]
-    if not lines:
+    clauses = [clause.strip() for clause in _CLAUSE_BOUNDARY.split(final) if clause.strip()]
+    if not clauses:
         return None, "", "missing_explicit_final"
-    found, answer, prefix, failure = terminal_box(lines[-1])
+    declarations = [declared_answer(clause) for clause in clauses]
+    kind, answer, prefix, failure = declarations[-1]
     if failure:
         return None, "", failure
-    if not found:
-        found, answer = _explicit_answer(lines[-1])
-    if not found and canonical_answer(lines[-1]) is not None:
-        answer = lines[-1]
+    if kind is None and canonical_answer(clauses[-1]) is not None:
+        answer = clauses[-1]
     if answer is None:
+        if any(previous_failure == "conflicting_finals" for _, _, _, previous_failure in declarations[:-1]):
+            return None, "", "conflicting_finals"
+        prior_claims = [previous_kind for previous_kind, previous, _, _ in declarations[:-1] if previous is not None]
+        if prior_claims:
+            return None, "", "trailing_text_after_box" if prior_claims[-1] == "box" else "text_after_final_claim"
         return None, "", "missing_explicit_final"
     canonical = canonical_answer(answer)
     explanation = []
-    only_numbers = all(canonical_answer(line) is not None for line in lines)
-    for line in lines[:-1]:
-        boxed, previous, _, bad_box = terminal_box(line)
-        if not boxed:
-            marked, previous = _explicit_answer(line)
-            if not marked and only_numbers:
-                previous = line
-        if bad_box == "conflicting_finals" or previous is not None and canonical_answer(previous) != canonical:
+    only_numbers = all(canonical_answer(clause) is not None for clause in clauses)
+    for clause, (previous_kind, previous, previous_prefix, problem) in zip(clauses[:-1], declarations[:-1], strict=True):
+        if previous_kind is None and only_numbers:
+            previous = clause
+        if problem == "conflicting_finals" or previous is not None and canonical_answer(previous) != canonical:
             return None, "", "conflicting_finals"
-        if not boxed and previous is None and not evaluation._ANSWER.match(line):
-            explanation.append(line)
+        if problem is not None:
+            return None, "", "unverifiable_previous_final"
+        if previous_kind is None and previous is None:
+            explanation.append(clause)
+        elif any(character.isalnum() for character in previous_prefix):
+            explanation.append(previous_prefix)
     if any(character.isalnum() for character in prefix):
         explanation.append(prefix)
     if separator:
@@ -143,12 +200,17 @@ def offline_reward(row, record):
         if predicted is None:
             return Reward(None, "unverifiable_prediction")
         reference = row.get("answer")
-        if reference is None or reference == "":
+        if reference is None or isinstance(reference, str) and not reference.strip():
             return Reward(None, "missing_reference")
-        boxed, value = _last_box(reference)
-        expected = canonical_answer(value if boxed else reference)
+        expected = canonical_answer(reference)
+        if expected is None and isinstance(reference, str) and evaluation._BOX.match(_normalized(reference)):
+            boxed, value, prefix, bad_box = terminal_box(_normalized(reference))
+            if boxed and not prefix.strip() and bad_box is None:
+                expected = canonical_answer(value)
         if expected is None:
             return Reward(None, "unverifiable_reference")
+        if predicted[0] != expected[0] and "literal_none" not in {predicted[0], expected[0]}:
+            return Reward(None, "answer_type_mismatch")
         if predicted != expected:
             outcome = "false_explicit_none" if predicted[0] == "literal_none" else (
                 "numeric_for_none" if expected[0] == "literal_none" else "wrong_answer")
