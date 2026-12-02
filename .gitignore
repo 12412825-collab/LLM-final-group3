@@ -53,3 +53,7 @@ venv/
 .vscode/settings.json
 .vscode/launch.json
 .DS_Store
+
+# Private rollout ledgers and sidecars
+*.sqlite3
+*.sqlite3-*
