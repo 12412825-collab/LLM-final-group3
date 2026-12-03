@@ -17,7 +17,8 @@ from .sc_question_identity import IDENTITY_VERSION, canonical_question_id, canon
 
 REWARD_VERSION = "strict-terminal-binary-math-v6"
 RECOVERED_REWARD_VERSION = "strict-terminal-binary-math-v7"
-SUPPORTED_REWARD_VERSIONS = (REWARD_VERSION, RECOVERED_REWARD_VERSION)
+GUARDED_REWARD_VERSION = "strict-terminal-binary-math-v8"
+SUPPORTED_REWARD_VERSIONS = (REWARD_VERSION, RECOVERED_REWARD_VERSION, GUARDED_REWARD_VERSION)
 MAX_ATTEMPTS = 8
 MAX_UPDATES = 20
 ROLE_TOKEN = re.compile(r"<\|[^<>\n]*\|>")
@@ -642,7 +643,12 @@ def offline_reward(row, record, *, reward_version=REWARD_VERSION):
     from .sc_reward_recovery import recovered_reward
 
     try:
-        return recovered_reward(row, record["text"], decision)
+        recovered = recovered_reward(row, record["text"], decision)
+        if reward_version == RECOVERED_REWARD_VERSION:
+            return recovered
+        from .sc_reward_scope import apply_scope_guards
+
+        return apply_scope_guards(row, record, recovered)
     except (ArithmeticError, KeyError, TypeError, ValueError):
         return Reward(None, "checker_failed")
 
@@ -969,9 +975,12 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None, 
               "token_budget": store.contract["token_budget"], "attempts": sum(states.values()),
               "max_attempts_one_question": max(attempts.values(), default=0), "optimizer_updates": 0,
               "reward_version": reward_version, "contract_sha256": digest(store.contract)}
-    if reward_version == RECOVERED_REWARD_VERSION:
+    if reward_version in {RECOVERED_REWARD_VERSION, GUARDED_REWARD_VERSION}:
         recovery_path = Path(__file__).with_name("sc_reward_recovery.py")
         report["reward_implementation_sha256"] = hashlib.sha256(recovery_path.read_bytes()).hexdigest()
+    if reward_version == GUARDED_REWARD_VERSION:
+        scope_path = Path(__file__).with_name("sc_reward_scope.py")
+        report["reward_scope_sha256"] = hashlib.sha256(scope_path.read_bytes()).hexdigest()
     return report, approved_check
 
 
