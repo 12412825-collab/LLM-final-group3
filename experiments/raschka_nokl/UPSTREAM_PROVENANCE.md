@@ -46,7 +46,7 @@ The course adaptation was developed from a blob-filtered sparse checkout contain
 Use the authorized course GPU scheduler and its shared lock to invoke this entry point. All path variables below refer to private, local-to-server artifacts. Set the hashes from independent frozen manifests.
 
 ~~~sh
-python train.py --model "$COURSE_BASE" --model-sha256 "$BASE_SHA" \
+python experiments/raschka_nokl/train.py --model "$COURSE_BASE" --model-sha256 "$BASE_SHA" \
   --template-sha256 "$TEMPLATE_SHA" --pool "$FROZEN_POOL" \
   --pool-sha256 "$POOL_SHA" --output "$NEW_PRIVATE_RUN" --attempts 50
 ~~~
