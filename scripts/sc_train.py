@@ -227,9 +227,22 @@ def verify_initial_checkpoint(run, expected, base, data):
     if (expected_artifact != observed_artifact or f"{MODEL_NAME}/model.safetensors" not in observed_artifact
             or observed_artifact.get(f"{MODEL_NAME}/chat_template.jinja") != base["template_sha256"]):
         raise ValueError("continuation parent files differ from independently reloaded export")
-    return artifact, {"experiment_id": manifest["experiment_id"], "manifest_sha256": expected,
-                      "weights_sha256": observed_artifact[f"{MODEL_NAME}/model.safetensors"],
-                      "prepared_manifest_sha256": manifest["data"]["prepared_manifest_sha256"]}
+    binding = {"experiment_id": manifest["experiment_id"], "manifest_sha256": expected,
+               "weights_sha256": observed_artifact[f"{MODEL_NAME}/model.safetensors"]}
+    prepared = manifest["data"].get("prepared_manifest_sha256")
+    if verified_hash(prepared):
+        binding["prepared_manifest_sha256"] = prepared
+    elif (manifest["data"].get("paired_n1") is True
+          and manifest.get("rationale_review", {}).get("arm") == "control"
+          and verified_hash(manifest["data"].get("old_arm_deterministic_replay_sha256"))
+          and verified_hash(manifest.get("training_examples_sha256"))
+          and verified_hash(manifest.get("termination_targets", {}).get("identity_sha256"))):
+        binding["training_examples_sha256"] = manifest["training_examples_sha256"]
+        binding["deterministic_replay_sha256"] = manifest["data"]["old_arm_deterministic_replay_sha256"]
+        binding["encoded_labels_sha256"] = manifest["termination_targets"]["identity_sha256"]
+    else:
+        raise ValueError("verified parent has no supported training-data identity")
+    return artifact, binding
 
 
 @dataclass(frozen=True)

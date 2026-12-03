@@ -114,6 +114,22 @@ class SFTGateTests(unittest.TestCase):
         self.assertEqual((path, evidence["weights_sha256"]), (artifact, runner.sha(weights)))
         with self.assertRaisesRegex(ValueError, "same-course"):
             runner.verify_initial_checkpoint(self.root, manifest_hash, base, {"archive_sha256": "c" * 64})
+        # The original paired control records the training examples and native labels separately.
+        legacy = runner.read_object(manifest_path)
+        del legacy["data"]["prepared_manifest_sha256"]
+        legacy["data"].update(paired_n1=True, old_arm_deterministic_replay_sha256="d" * 64)
+        legacy.update(training_examples_sha256="e" * 64, termination_targets={"identity_sha256": "f" * 64},
+                      rationale_review={"arm": "control"})
+        manifest_path.write_text(json.dumps(legacy), encoding="utf8")
+        manifest_hash = runner.sha(manifest_path)
+        _, legacy_evidence = runner.verify_initial_checkpoint(self.root, manifest_hash, base, course)
+        self.assertEqual(legacy_evidence["encoded_labels_sha256"], "f" * 64)
+        self.assertNotIn("prepared_manifest_sha256", legacy_evidence)
+        legacy["rationale_review"]["arm"] = "replacement"
+        manifest_path.write_text(json.dumps(legacy), encoding="utf8")
+        manifest_hash = runner.sha(manifest_path)
+        with self.assertRaisesRegex(ValueError, "training-data identity"):
+            runner.verify_initial_checkpoint(self.root, manifest_hash, base, course)
         weights.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "files differ"):
             runner.verify_initial_checkpoint(self.root, manifest_hash, base, course)
