@@ -22,7 +22,8 @@ import sc_train
 from sc_rollouts import verified_checkpoint
 from sc_train import (BASE_ID, BASE_WEIGHTS_SHA256, MODEL_NAME, encode_row, fingerprint, install_adapter,
                       read_object, sha, train_model, verify_base)
-from sta324.sc_arch_rollouts import (MAX_UPDATES, Generated, RolloutStore, audit, bounded_training_plan, canonical_answer,
+from sta324.sc_arch_rollouts import (MAX_UPDATES, REWARD_VERSION, SUPPORTED_REWARD_VERSIONS, Generated, RolloutStore,
+                                    audit, bounded_training_plan, canonical_answer,
                                     collect, completion_record, digest, generation_record, offline_reward, question_key,
                                     reviewed_training_rows, settings, terminal_box, text_hash)
 from sta324.sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives
@@ -300,9 +301,9 @@ def collect_run(args, rows, source, model_dir, template, parent):
 
     with RolloutStore(args.output / "rollouts.sqlite3", contract) as store:
         verify_raw = raw_verifier(tokenizer, eos)
-        audit(rows, store, verify_raw=verify_raw)
+        audit(rows, store, verify_raw=verify_raw, reward_version=args.reward_version)
         collect(rows, store, generate)
-        report, _ = audit(rows, store, verify_raw=verify_raw)
+        report, _ = audit(rows, store, verify_raw=verify_raw, reward_version=args.reward_version)
     decision = report['outcomes']
     comparison = {'correct': sum(decision.get(key, 0) for key in ('correct','correct_literal_none','correct_explicit_underdetermination')),
                   'denominator': len(rows)} if greedy else {}
@@ -341,7 +342,8 @@ def offline(args, rows, source, parent, model_dir, template):
     export_attempt = reward_rows.append if want_attempts else None
     with RolloutStore(path, contract, readonly=True) as store:
         report, reviewable = audit(rows, store, verify_raw=raw_verifier(tokenizer, eos), on_reward=export_attempt,
-                                   render_missing=lambda question: render_prompt(tokenizer, question))
+                                   render_missing=lambda question: render_prompt(tokenizer, question),
+                                   reward_version=getattr(args, "reward_version", REWARD_VERSION))
     if sha(path) != ledger_hash:
         raise ValueError("the rollout ledger changed during offline verification")
     return {**report, "ledger_sha256": ledger_hash}, reviewable, reward_rows
@@ -826,10 +828,19 @@ def rft_terminal_targets(examples, tokenizer):
             'identity_sha256': digest([(row.input_ids, row.labels, row.target_kinds) for row in examples])}
 
 
-def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
+def source_rft_snapshot_roles(steps):
+    if not steps:
+        raise ValueError("RFT snapshot plan requires a real optimizer step")
+    positions = {"early": 1, "middle": max(1, (steps + 1) // 2), "final": steps}
+    return {step: [role for role, position in positions.items() if position == step]
+            for step in sorted(set(positions.values()))}
+
+
+def source_rft(args, rows, model_dir, template, reviewable, reward_rows, *, review_provider=None):
     if args.checkpoint_kind != 'base' or args.source != 'actual-learning' or not 1 <= args.rft_epochs <= 2:
         raise ValueError('source-arithmetic RFT requires original Base and one or two passes on the verified train-only pool')
-    kept, preview = source_rationale_review(args, rows, reviewable, reward_rows=reward_rows)
+    reviewer = source_rationale_review if review_provider is None else review_provider
+    kept, preview = reviewer(args, rows, reviewable, reward_rows=reward_rows)
     if not kept:
         raise ValueError('no source-attested natural-EOS rationale survived the RFT review')
     torch, device, model, tokenizer, eos, targets = open_training_checkpoint(args, model_dir, template)
@@ -849,20 +860,47 @@ def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
     probe_question = used[chosen[0]]['question']
     before = fingerprint(torch, model, prompt_tokens(tokenizer, probe_question)[:24])
     args.output.mkdir(mode=0o700, parents=True)
-    frozen, review = source_rationale_review(args, rows, reviewable, evidence_path=args.output / 'source-review.jsonl',
-                                            reward_rows=reward_rows)
+    snapshots = []
+    record_checkpoints = getattr(args, 'record_rft_adapters', False)
+    roles = source_rft_snapshot_roles(len(steps)) if record_checkpoints else {}
+    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    initial_parameters = sc_train.snapshot_parameters(trainable) if record_checkpoints else None
+
+    def save_adapter(step, seen_tokens, current_model):
+        if step not in roles:
+            return
+        path = args.output / 'rft_adapters' / f'step-{step:06d}'
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
+        current_model.save_pretrained(path, safe_serialization=True, save_embedding_layers=False)
+        files = {file.name: sha(file) for file in sorted(path.iterdir()) if file.is_file()}
+        if not {'adapter_model.safetensors', 'adapter_config.json'} <= set(files):
+            raise RuntimeError("the RFT checkpoint did not include loadable LoRA weights")
+        snapshots.append({'optimizer_step': step, 'assistant_loss_tokens_seen': seen_tokens,
+                          'roles': roles[step], 'path': path.relative_to(args.output).as_posix(),
+                          'cumulative_update_from_initial': sc_train.parameter_delta(torch, trainable, initial_parameters),
+                          'files': files})
+
+    frozen, review = reviewer(args, rows, reviewable, evidence_path=args.output / 'source-review.jsonl',
+                              reward_rows=reward_rows)
     if frozen != kept or preview['derivations_sha256'] != review['derivations_sha256']:
         raise ValueError('source review changed before the first update')
     training = train_model(torch, model, examples, steps, tokenizer,
                            {'warmup_fraction': 0.03, 'weight_decay': 0.01, 'max_grad_norm': 1.0,
                             'gradient_checkpointing': True}, args.learning_rate, device, 'bf16',
-                           end_supervision=args.rft_end_supervision)
+                           end_supervision=args.rft_end_supervision, audit_loss=record_checkpoints,
+                           audit_update_step=1 if record_checkpoints else None,
+                           checkpoint=save_adapter if record_checkpoints else None)
     if training['assistant_loss_tokens'] != tokens or training['optimizer_steps'] != len(steps):
         raise ValueError('actual RFT differs from the frozen source-reviewed training plan')
+    if record_checkpoints and (len(snapshots) != len(roles) or training['update_audit']['update_l2'] <= 0
+                               or any(row['cumulative_update_from_initial']['update_l2'] <= 0 for row in snapshots)):
+        raise RuntimeError("a planned RFT snapshot or actual parameter delta is missing")
     return {'loss_type': 'causal_lm_token_mean', 'training': training, 'rationale_review': review,
             'end_supervision': args.rft_end_supervision, 'termination_targets': termination,
             'encoding_exclusions': excluded, 'planned_passes': args.rft_epochs, 'supervised_token_cap': args.training_token_budget,
             'actual_exposures': len(chosen), 'unique_reviewed_traces_exposed': len(set(chosen)),
+            **({'rft_adapter_checkpoints': snapshots, 'distinct_rft_checkpoint_steps': len(snapshots)}
+               if record_checkpoints else {}),
             'training_examples_sha256': digest([used[index]['id'] for index in chosen]), 'lora': LORA, 'lora_targets': targets,
             'export': export_candidate(args.output, model, tokenizer, template, eos, probe_question, torch, before)}
 
@@ -913,7 +951,8 @@ def grpo_rollout_hook(rows, store, make_generate, encode_prompt, eos, args):
                 store.settle(key, index, None)
                 raise
             store.settle(key, index, record)
-            reward = offline_reward(row, record)
+            reward = offline_reward(row, record,
+                                    reward_version=getattr(args, "reward_version", REWARD_VERSION))
             unscorable += reward.value is None
             rewards.append(reward.value)
             ids.append(sample.ids)
@@ -934,6 +973,8 @@ class RewardWarningFilter(logging.Filter):
 
 
 def verify_grpo_admission(args, report):
+    if report.get("reward_version", REWARD_VERSION) != getattr(args, "reward_version", REWARD_VERSION):
+        raise ValueError("offline and online GRPO must use the same frozen reward version")
     if report.get('question_identity') != IDENTITY_VERSION:
         raise ValueError('legacy or development rollout evidence cannot admit optimizer updates; use a newly frozen canonical pool')
     online = {"seed": args.seed, "attempts_per_question": args.generations, "max_tokens": args.max_tokens,
@@ -941,7 +982,8 @@ def verify_grpo_admission(args, report):
     if report["sampling"] != online:
         raise ValueError("GRPO requires offline and online sampling parameters with the same group size and token cap")
     if args.min_mixed_groups < 1 or report["fully_scored_mixed_groups"] < args.min_mixed_groups:
-        raise ValueError("GRPO requires at least one fully scored offline group with mixed mathematical rewards")
+        raise ValueError(f"GRPO requires {args.min_mixed_groups} fully scored offline groups with mixed mathematical rewards; "
+                         f"verified {report['fully_scored_mixed_groups']}")
 
 
 def fully_scored_mixed_questions(rows, report):
@@ -1000,6 +1042,7 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
     lookup = {row["question"]: row for row in online_rows}
     contract = {**budget, "source": source, "checkpoint": parent, "eos_ids": eos, "kind": "grpo-online",
                 "loss_type": args.loss_type, "trl": actual_trl, "planned_updates": max_steps,
+                "reward_version": args.reward_version,
                 'question_identity': IDENTITY_VERSION,
                 'available_online_groups': len(online_rows),
                 "selected_ids_sha256": digest([canonical_question_id(row) for row in online_rows])}
@@ -1009,7 +1052,7 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
         rewards = []
         for question, ids in zip(prompts, completion_ids, strict=True):
             record = completion_record(ids, decode_completion(tokenizer, ids, eos), eos, args.max_tokens)
-            checked = offline_reward(lookup[question], record)
+            checked = offline_reward(lookup[question], record, reward_version=args.reward_version)
             rewards.append(checked.value)
         if any(value is None for value in rewards):
             raise ValueError("GRPO rejected unscoreable reward values before computing group advantages")
@@ -1093,7 +1136,8 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
         finally:
             model.generation_config.eos_token_id = original_eos
             trl_logger.removeFilter(redact)
-        online_report, _ = audit(online_rows, store, verify_raw=raw_verifier(tokenizer, eos))
+        online_report, _ = audit(online_rows, store, verify_raw=raw_verifier(tokenizer, eos),
+                                 reward_version=args.reward_version)
     if incomplete is not None:
         incomplete.update(online_rollout=online_report, telemetry_sha256=sha(telemetry) if telemetry.is_file() else None)
         sc_train.write_object(args.output / 'partial-report.json', incomplete)
@@ -1116,6 +1160,8 @@ def cli(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--source", choices=("d0", "solo", 'actual-learning'), required=True)
+    shared.add_argument("--reward-version", choices=SUPPORTED_REWARD_VERSIONS, default=REWARD_VERSION,
+                        help="frozen offline evaluator, also used for online GRPO rewards")
     shared.add_argument("--prepared", type=Path, required=True)
     shared.add_argument("--approval", type=Path, required=True)
     shared.add_argument("--pool-manifest-sha256")
@@ -1159,6 +1205,8 @@ def cli(argv=None):
         source_review.add_argument('--rft-end-supervision', choices=('template','dual-stop'), default='template',
                                    help='dual-stop replaces only the loss on an existing native turn-end label')
     rft_parser.add_argument('--rft-epochs', type=int, default=1)
+    rft_parser.add_argument('--record-rft-adapters', action='store_true',
+                            help='retain early, middle and final LoRA with realized update telemetry')
     continued.add_argument('--decisions', type=Path, required=True, help='same reviews for both paired arms')
     for supervised in (rft_parser, continued):
         supervised.add_argument("--training-token-budget", type=int, required=True)
@@ -1189,6 +1237,8 @@ def cli(argv=None):
         rows, source = pool(args)
         training = args.action in {"rft", "continue-sft", "grpo"}
         source_rft_mode = args.action == 'rft' and args.source_rationale_review
+        if getattr(args, 'record_rft_adapters', False) and not source_rft_mode:
+            raise ValueError("RFT adapter snapshots require audited source RFT mode")
         independent = getattr(args, 'independent_review', None)
         proofs = getattr(args, 'independent_proofs', None)
         if bool(independent) != bool(proofs) or independent and not (source_rft_mode or args.action == 'rationale-audit'):

@@ -16,6 +16,8 @@ from .sc_question_identity import IDENTITY_VERSION, canonical_question_id, canon
 
 
 REWARD_VERSION = "strict-terminal-binary-math-v6"
+RECOVERED_REWARD_VERSION = "strict-terminal-binary-math-v7"
+SUPPORTED_REWARD_VERSIONS = (REWARD_VERSION, RECOVERED_REWARD_VERSION)
 MAX_ATTEMPTS = 8
 MAX_UPDATES = 20
 ROLE_TOKEN = re.compile(r"<\|[^<>\n]*\|>")
@@ -606,7 +608,7 @@ def compare_statement(row, statement, reasoning):
                   evidence, calculation)
 
 
-def offline_reward(row, record):
+def _v6_reward(row, record):
     """Never promote truncated, malformed or conflicting finals to training positives."""
     if record["finish"] == "length":
         return Reward(None, "truncated")
@@ -628,6 +630,20 @@ def offline_reward(row, record):
         return compare_statement(row, statement, reasoning)
     except Exception:
         # A verifier error is missing evidence. It must not be used as a negative.
+        return Reward(None, "checker_failed")
+
+
+def offline_reward(row, record, *, reward_version=REWARD_VERSION):
+    if reward_version not in SUPPORTED_REWARD_VERSIONS:
+        raise ValueError("unknown offline reward version")
+    decision = _v6_reward(row, record)
+    if reward_version == REWARD_VERSION:
+        return decision
+    from .sc_reward_recovery import recovered_reward
+
+    try:
+        return recovered_reward(row, record["text"], decision)
+    except (ArithmeticError, KeyError, TypeError, ValueError):
         return Reward(None, "checker_failed")
 
 
@@ -792,7 +808,8 @@ def collect(rows, store, generate):
             store.settle(key, index, record)
 
 
-def attempt_evidence(row, index, seed, charge, state, record, reward, contract, render_missing):
+def attempt_evidence(row, index, seed, charge, state, record, reward, contract, render_missing,
+                     reward_version=REWARD_VERSION):
     checkpoint = contract.get("checkpoint", {})
     checkpoint_hash = checkpoint.get("manifest_sha256") or checkpoint.get("files", {}).get("model.safetensors")
     prompt = record["prompt"] if record else None
@@ -819,7 +836,7 @@ def attempt_evidence(row, index, seed, charge, state, record, reward, contract, 
             "total_tokens": len(prompt_ids) + len(record["ids"]) if record else None,
             "charged_completion_tokens": charge,
             "legacy_local_scorer": legacy_assessment(row, record["text"] if record else None),
-            "offline_scorer": REWARD_VERSION, "reward": reward.value, "reward_outcome": reward.outcome,
+            "offline_scorer": reward_version, "reward": reward.value, "reward_outcome": reward.outcome,
             'reward_category': reward_category(reward, state),
             "answer_declaration": reward.declaration, "exact_comparison": reward.calculation,
             "review_status": review_status}
@@ -869,7 +886,9 @@ def group_accounting(records, attempts_per_question, identity_field):
             'totals': {field: sum(row[field] for row in results) for field in costs}, 'groups': results}
 
 
-def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
+def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None, reward_version=REWARD_VERSION):
+    if reward_version not in SUPPORTED_REWARD_VERSIONS:
+        raise ValueError("unsupported rollout reward version")
     canonical_representatives(rows, canonical_answer)
     by_id = {question_key(row, store.contract): row for row in rows}
     if len(by_id) != len(rows):
@@ -895,7 +914,7 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
                 raise ValueError("invalid unresolved rollout charge")
             if on_reward is not None:
                 on_reward(attempt_evidence(by_id[qid], index, seed, charge, state, None, Reward(None, state),
-                                           store.contract, render_missing))
+                                           store.contract, render_missing, reward_version))
             group_records.append({'question_id': by_id[qid]['id'], 'canonical_question_id': canonical_question_id(by_id[qid]),
                                   'attempt': index,
                                   'reward': None, 'reward_outcome': state, 'generation_state': state,
@@ -909,7 +928,7 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
             raise ValueError("recorded prompt or token decode differs from the verified source and tokenizer")
         total += charge
         finishes[record["finish"]] += 1
-        reward = offline_reward(by_id[qid], record)
+        reward = offline_reward(by_id[qid], record, reward_version=reward_version)
         outcomes[reward.outcome] += 1
         key = text_hash(normalized(record["text"]))
         duplicate = key in unique[qid]
@@ -927,7 +946,7 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
                               'completion_tokens': len(record['ids'])})
         if on_reward is not None:
             on_reward(attempt_evidence(by_id[qid], index, seed, charge, state, record, reward,
-                                       store.contract, render_missing))
+                                       store.contract, render_missing, reward_version))
     if amount > store.contract["token_budget"]:
         raise ValueError("rollout ledger exceeds the authorized token budget")
     group_outcomes = Counter("mixed" if values == {0, 1} else "all_correct" if values == {1} else "all_wrong"
@@ -949,7 +968,10 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
               "groups_with_explicit_math": len(math), "generated_tokens": total, "charged_tokens": amount,
               "token_budget": store.contract["token_budget"], "attempts": sum(states.values()),
               "max_attempts_one_question": max(attempts.values(), default=0), "optimizer_updates": 0,
-              "reward_version": REWARD_VERSION, "contract_sha256": digest(store.contract)}
+              "reward_version": reward_version, "contract_sha256": digest(store.contract)}
+    if reward_version == RECOVERED_REWARD_VERSION:
+        recovery_path = Path(__file__).with_name("sc_reward_recovery.py")
+        report["reward_implementation_sha256"] = hashlib.sha256(recovery_path.read_bytes()).hexdigest()
     return report, approved_check
 
 
