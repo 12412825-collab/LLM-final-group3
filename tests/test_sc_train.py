@@ -18,17 +18,27 @@ SPEC.loader.exec_module(runner)
 
 
 class SFTObjectiveTests(unittest.TestCase):
-    def test_reasoning_weights_use_one_optimizer_step_denominator(self):
-        import torch
-
-        ratio = runner.parse_reasoning_weight("89/1697")
-        x = torch.tensor([2., 3., 5., 7.], requires_grad=True)
+    @staticmethod
+    def weighted_examples():
         first = runner.Example((0, 1, 2), (-100, 1, 2), (0,), 2,
                                (runner.MASK, runner.REASONING, runner.ANSWER))
         second = runner.Example((0, 3, 4), (-100, 3, 4), (0,), 2,
                                 (runner.MASK, runner.REASONING, runner.REASONING))
-        denominator = runner.effective_weight_ticks((row for row in (first, second)), ratio)
+        return first, second
+
+    def test_reasoning_weight_denominator_consumes_one_generator_across_microbatches(self):
+        ratio = runner.parse_reasoning_weight("89/1697")
+        denominator = runner.effective_weight_ticks((row for row in self.weighted_examples()), ratio)
         self.assertEqual(denominator, 3 * 89 + 1697)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "optional PyTorch autograd check")
+    def test_weighted_autograd_uses_the_same_denominator_for_both_microbatches(self):
+        import torch
+
+        ratio = runner.parse_reasoning_weight("89/1697")
+        x = torch.tensor([2., 3., 5., 7.], requires_grad=True)
+        first, second = self.weighted_examples()
+        denominator = runner.effective_weight_ticks(iter((first, second)), ratio)
         first_loss = runner.weighted_objective_sum(x[:2], torch.tensor(first.target_kinds[1:]), ratio)
         second_loss = runner.weighted_objective_sum(x[2:], torch.tensor(second.target_kinds[1:]), ratio)
         (first_loss / denominator).backward()
