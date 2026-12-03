@@ -16,6 +16,51 @@ from upstream_core import KVCache, sequence_logprob, top_p_filter
 
 
 STOPS = (151643, 151645)
+EFFECTIVE_CHECKPOINTS = (5, 10, 20, 50)
+LEGACY_TRAINER_SHA256 = '0580106fda532ef46f614e0f079d515f785e09301e4e19c2a78ac712e244cb2a'
+
+
+def select_group(rewards, policy):
+    """Return the reason and exact trajectory indices entering the score-function loss."""
+    known = [i for i, r in enumerate(rewards) if r is not None]
+    incomplete = len(known) != len(rewards)
+    if incomplete and policy == 'complete':
+        return 'unknown_group', []
+    values = {rewards[i] for i in known}
+    if values == {0.0, 1.0}:
+        return ('partial_mixed_update' if incomplete else 'mixed_update'), known
+    if incomplete:
+        return 'unknown_group', []
+    return ('all_correct' if values == {1.0} else 'all_zero'), []
+
+
+def check_resume_transition(checkpoint, parent_sha, signatures, parent_pool, rows):
+    manifest = checkpoint/'manifest.json'
+    manifest_sha = digest(manifest)
+    if parent_sha and manifest_sha != parent_sha:
+        raise ValueError('Resume manifest differs from the frozen parent digest')
+    meta = json.loads(manifest.read_bytes())
+    old = meta['signature']
+    changed = sorted(k for k in old.keys() | signatures.keys() if old.get(k) != signatures.get(k))
+    compatible_legacy = changed == ['trainer'] and old['trainer'] == LEGACY_TRAINER_SHA256
+    if changed and not parent_sha and not compatible_legacy:
+        raise ValueError(f'Changed resume settings {changed} require an explicit frozen parent digest')
+    allowed = {'trainer', 'pool', 'group_policy', 'reward_extension', 'safe_reward'}
+    if set(changed) - allowed:
+        raise ValueError(f'Incompatible algorithm, model, original reward or assets: {changed}')
+    if 'pool' in changed:
+        if not parent_pool or digest(parent_pool) != old['pool']:
+            raise ValueError('A changed schedule requires the exact previous pool')
+        old_rows = [json.loads(line) for line in parent_pool.read_bytes().splitlines()]
+        consumed = meta['attempt']
+        if len(old_rows) < consumed or old_rows[:consumed] != rows[:consumed]:
+            raise ValueError('A continuation schedule must preserve every consumed row in order')
+    if digest(checkpoint/'model/model.safetensors') != meta['model_sha256']:
+        raise ValueError('Parent weights failed the checkpoint digest')
+    if digest(checkpoint/'resume.pt') != meta['resume_sha256']:
+        raise ValueError('Parent optimizer/RNG failed the checkpoint digest')
+    return meta, dict(manifest_sha256=manifest_sha, model_sha256=meta['model_sha256'],
+                      optimizer_rng_sha256=meta['resume_sha256'], changed_signature_fields=changed)
 
 
 def append(path, item):
@@ -57,13 +102,14 @@ def advantages_for(rewards):
 
 def update(model, optimizer, prompt, trajectories, rewards):
     """Sequential backward is the derivative of the arithmetic mean of G sequence terms."""
-    adv=advantages_for(torch.tensor(rewards,device='cuda',dtype=torch.float32))
+    device=next(model.parameters()).device
+    adv=advantages_for(torch.tensor(rewards,device=device,dtype=torch.float32))
     optimizer.zero_grad(set_to_none=True)
     model.train()
     losses=[]
     logps=[]
     for a,response in zip(adv,trajectories,strict=True):
-        seq=torch.tensor(prompt+response,device='cuda',dtype=torch.long)
+        seq=torch.tensor(prompt+response,device=device,dtype=torch.long)
         lp=sequence_logprob(model,seq,len(prompt))
         loss=-(a.detach()*lp)/len(rewards)
         loss.backward()
@@ -114,43 +160,68 @@ def run(args):
                 'upstream_core':digest(Path(__file__).with_name('upstream_core.py')),
                 'num_rollouts':8,'max_new_tokens':512,'temperature':.8,'top_p':.9,'lr':1e-5,'seed':42,
                 'upstream':'4a43236459670b92989a5771a9ca31c506ab0c9c'}
-    assert (signatures['base'],signatures['template'],signatures['pool']) == (
-        args.model_sha256,args.template_sha256,args.pool_sha256)
+    grade=outcome
+    if args.reward_version in ('v2','safe'):
+        from reward_expansion import outcome as grade
+        signatures['reward_extension']=digest(Path(__file__).with_name('reward_expansion.py'))
+    if args.reward_version=='safe':
+        from reward_safe import outcome as grade
+        signatures['safe_reward']=digest(Path(__file__).with_name('reward_safe.py'))
+    if args.group_policy!='complete':
+        signatures['group_policy']=args.group_policy
+    if (signatures['base'],signatures['template'],signatures['pool']) != (
+            args.model_sha256,args.template_sha256,args.pool_sha256):
+        raise ValueError('Course Base, template or question pool failed its pinned digest')
     rows=[json.loads(line) for line in args.pool.read_bytes().splitlines()]
     assert rows and all(r['split']=='train' for r in rows)
     assert len({r['canonical_question_id'] for r in rows})==len(rows)
     if args.attempts>len(rows):
         raise ValueError('Supply a long enough frozen, distinct-question queue')
-    args.output.mkdir(parents=True,exist_ok=False)
-    (args.output/'checkpoints').mkdir()
+    if args.attempts<=0 or (args.stop_at_effective is not None and args.stop_at_effective<=0):
+        raise ValueError('Requested budgets must be positive')
+    if (args.resume_parent_sha256 or args.parent_pool) and not args.resume:
+        raise ValueError('Parent pins require a checkpoint')
+    parents=args.output.resolve().parents
+    if args.model.resolve() in parents or (args.resume and args.resume.resolve() in parents):
+        raise ValueError('Output must be separate from the original model and parent checkpoint')
     torch.manual_seed(42)
     torch.cuda.manual_seed_all(42)
     checkpoint=args.resume
     initial=0
     effective=0
     counters=Counter()
+    lineage=None
     if checkpoint:
-        meta=json.loads((checkpoint/'manifest.json').read_bytes())
-        assert meta['signature']==signatures
-        assert digest(checkpoint/'model/model.safetensors')==meta['model_sha256']
-        assert digest(checkpoint/'resume.pt')==meta['resume_sha256']
+        meta,lineage=check_resume_transition(checkpoint,args.resume_parent_sha256,signatures,args.parent_pool,rows)
         initial,effective=meta['attempt'],meta['effective_updates']
         counters.update(meta['counters'])
-        if initial>=args.attempts:
+        if initial>=args.attempts or (args.stop_at_effective is not None and effective>=args.stop_at_effective):
             raise ValueError('Requested interval already complete')
+    args.output.mkdir(parents=True,exist_ok=False)
+    (args.output/'checkpoints').mkdir()
     model,tok,template,info=load_policy(checkpoint/'model' if checkpoint else args.model,args.model,'cuda')
     optimizer=torch.optim.AdamW(model.parameters(),lr=1e-5)
     if checkpoint:
         saved=torch.load(checkpoint/'resume.pt',map_location='cpu',weights_only=True)
+        steps={int(s['step']) for s in saved['optimizer']['state'].values()}
+        if steps!=({effective} if effective else set()):
+            raise ValueError('Saved AdamW moment steps disagree with checkpoint effective updates')
         optimizer.load_state_dict(saved['optimizer'])
         torch.set_rng_state(saved['rng'])
         torch.cuda.set_rng_state(saved['cuda_rng'])
+        if not (torch.equal(torch.get_rng_state(),saved['rng']) and
+                torch.equal(torch.cuda.get_rng_state(),saved['cuda_rng'])):
+            raise RuntimeError('Parent CPU/CUDA RNG restoration failed')
+        lineage.update(optimizer_steps=sorted(steps), optimizer_parameters=len(optimizer.state),
+                       cpu_rng_restored=True, cuda_rng_restored=True)
         del saved
     torch.cuda.reset_peak_memory_stats()
     write_json(args.output/'preflight.json',dict(**info,signature=signatures,
                initial_attempt=initial,initial_effective_updates=effective,step_zero_model=str(args.model),
                gpu=torch.cuda.get_device_name(0),torch=torch.__version__,prompt='course template, unchanged user problem',
-               unknown='skip entire group',uniform='skip backward and optimizer',
+               unknown='skip entire group' if args.group_policy=='complete' else 'exclude unknown trajectories',
+               group_policy=args.group_policy,reward_version=args.reward_version,lineage=lineage,
+               stop_at_effective=args.stop_at_effective,uniform='skip backward and optimizer',
                stop_ids=STOPS,checkpoint_axis='attempts',resume_parent=str(checkpoint) if checkpoint else None))
     started=time.perf_counter()
     for i in range(initial,args.attempts):
@@ -168,7 +239,7 @@ def run(args):
             # Preserve role/special tokens inside content; strip only generated terminal stop for grading.
             content=tok.decode(seq[:-1] if stopped else seq,skip_special_tokens=False,clean_up_tokenization_spaces=False)
             finish='stop' if stopped else 'length'
-            tag,reward=outcome(content,r['canonical_answer'],finish)
+            tag,reward=grade(content,r['canonical_answer'],finish)
             if reward not in (None,0.,1.):
                 raise ValueError('Unexpected reward')
             rewards.append(reward)
@@ -179,13 +250,10 @@ def run(args):
                    finish=finish,stop_id=seq[-1] if stopped else None,reward=reward,category=tag))
         previous=effective
         update_info={}
-        if None in rewards:
-            status='unknown_group'
-        elif len(set(rewards))==1:
-            status='all_correct' if rewards[0]==1 else 'all_zero'
-        else:
-            status='mixed_update'
-            update_info=update(model,optimizer,prompt,responses,rewards)
+        status,indices=select_group(rewards,args.group_policy)
+        if indices:
+            update_info=update(model,optimizer,prompt,[responses[j] for j in indices],
+                               [rewards[j] for j in indices])
             effective+=1
         counters[status]+=1
         tokens=sum(map(len,responses))
@@ -193,18 +261,26 @@ def run(args):
         seconds=time.perf_counter()-group_start
         record=dict(attempt=i+1,question_id=r['question_id'],canonical_question_id=r['canonical_question_id'],
                     source_id=r['source_id'],status=status,rewards=rewards,reward_classes=dict(categories),
+                    known_trajectories=sum(v is not None for v in rewards),
+                    loss_rollout_indices=indices,loss_denominator=len(indices),
                     optimizer_steps=effective,effective_updates=effective,tokens=tokens,seconds=seconds,
                     tokens_per_second=tokens/seconds,completion_lengths=list(map(len,responses)),
                     truncated=sum(seq[-1] not in STOPS for seq in responses),
                     peak_gpu_bytes=torch.cuda.max_memory_allocated(),**update_info)
         append(args.output/'group.jsonl',record)
         print(f"attempt={i+1} effective={effective} status={status} tokens={tokens}",flush=True)
-        if (i+1 in (10,25,50,75,100,args.attempts)) or (previous==0 and effective==1):
+        stop_now=effective==args.stop_at_effective
+        milestone=previous!=effective and effective in (1,*EFFECTIVE_CHECKPOINTS)
+        if (i+1 in (10,25,50,75,100,args.attempts)) or milestone or stop_now:
             save_checkpoint(model,optimizer,args,i+1,effective,counters,
                             str(checkpoint) if checkpoint else None,signatures)
-    write_json(args.output/'complete.json',dict(attempts=args.attempts,effective_updates=effective,
+        if stop_now:
+            break
+    write_json(args.output/'complete.json',dict(attempts=i+1,effective_updates=effective,
                optimizer_steps=effective,counters=dict(counters),wall_seconds=time.perf_counter()-started,
-               peak_gpu_bytes=torch.cuda.max_memory_allocated(),first_attempt=initial+1))
+               peak_gpu_bytes=torch.cuda.max_memory_allocated(),first_attempt=initial+1,
+               new_optimizer_steps=effective-(meta['effective_updates'] if checkpoint else 0),
+               ended_by='effective_target' if stop_now else 'attempt_limit'))
 
 
 if __name__=='__main__':
@@ -215,4 +291,9 @@ if __name__=='__main__':
         parser.add_argument('--'+name,required=True)
     parser.add_argument('--attempts',type=int,default=50)
     parser.add_argument('--resume',type=Path)
+    parser.add_argument('--resume-parent-sha256',help='Pinned parent manifest.json digest for an explicit branch')
+    parser.add_argument('--parent-pool',type=Path,help='Original frozen queue, required when its digest changes')
+    parser.add_argument('--reward-version',choices=('v1','v2','safe'),default='v1')
+    parser.add_argument('--group-policy',choices=('complete','partial-known'),default='complete')
+    parser.add_argument('--stop-at-effective',type=int,help='Absolute cumulative effective update count')
     run(parser.parse_args())
