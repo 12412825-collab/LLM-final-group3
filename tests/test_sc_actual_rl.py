@@ -11,10 +11,28 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'src'))
 
 from sc_posttrain import (ACTUAL_POOL_SCOPE, actual_pool, arithmetic_tree, certify_rationale,
-                          pinned_review_file, sha, source_scoped_box_final, source_unit_after_box)
+                          pinned_review_file, rft_terminal_targets, sha, source_scoped_box_final,
+                          source_unit_after_box)
+from sc_train import Example
+from sta324.sc_sft_diagnostics import DOCUMENT_END, MASK, RAW_BODY, TURN_END
 
 
 class ActualRLPreflightTest(unittest.TestCase):
+    def test_rft_marginal_stop_uses_only_the_shifted_existing_native_end(self):
+        tokenizer = SimpleNamespace(unk_token_id=-1, convert_tokens_to_ids={
+            '<|im_end|>': 151645, '<|endoftext|>': 151643}.get)
+        example = Example((3, 5, 151645), (-100, 5, 151645), (3,), 2, (MASK, RAW_BODY, TURN_END))
+        proof = rft_terminal_targets([example], tokenizer)
+        self.assertEqual(proof['stop_ids'], [151645, 151643])
+        self.assertEqual(proof['positions'], [{'label_index':2,'predicting_logit_index':1,'label_id':151645,
+                                               'assistant_labels':2,'prompt_labels_masked':1}])
+        document = Example((3, 5, 151643), (-100, 5, 151643), (3,), 2, (MASK, RAW_BODY, DOCUMENT_END))
+        with self.assertRaisesRegex(ValueError, 'existing shifted final native turn-end'):
+            rft_terminal_targets([document], tokenizer)
+        interior = Example((3, 151645, 5), (-100, 151645, 5), (3,), 2, (MASK, TURN_END, RAW_BODY))
+        with self.assertRaisesRegex(ValueError, 'existing shifted final native turn-end'):
+            rft_terminal_targets([interior], tokenizer)
+
     def test_independent_unit_exception_requires_one_correct_answer_and_explicit_target(self):
         question = 'A trip lasts half an hour. How many minutes long is the trip?'
         expected = ('numeric', Fraction(30))

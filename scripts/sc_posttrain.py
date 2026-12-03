@@ -26,6 +26,7 @@ from sta324.sc_arch_rollouts import (MAX_UPDATES, Generated, RolloutStore, audit
                                     collect, completion_record, digest, generation_record, offline_reward, question_key,
                                     reviewed_training_rows, settings, terminal_box, text_hash)
 from sta324.sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives
+from sta324.sc_sft_diagnostics import TURN_END, configured_stop_ids, validate_labeled_sequence
 
 
 LORA = {"target_modules": "all-linear", "r": 32, "lora_alpha": 64, "lora_dropout": 0.05}
@@ -791,13 +792,7 @@ def source_rationale_review(args, rows, reviewable, *, evidence_path=None, rewar
                       'derivations_sha256': descriptor['sha256'], 'review_sha256': sha(evidence_path) if evidence_path else None}
 
 
-def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
-    if args.checkpoint_kind != 'base' or args.source != 'actual-learning' or not 1 <= args.rft_epochs <= 2:
-        raise ValueError('source-arithmetic RFT requires original Base and one or two passes on the verified train-only pool')
-    kept, preview = source_rationale_review(args, rows, reviewable, reward_rows=reward_rows)
-    if not kept:
-        raise ValueError('no source-attested natural-EOS rationale survived the RFT review')
-    torch, device, model, tokenizer, eos, targets = open_training_checkpoint(args, model_dir, template)
+def source_rft_examples(kept, tokenizer, max_length):
     examples, used, excluded = [], [], 0
     for row in kept:
         try:
@@ -805,11 +800,40 @@ def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
         except ValueError:
             excluded += 1
             continue
-        if len(encoded.input_ids) > min(model.config.max_position_embeddings, 2048):
+        if len(encoded.input_ids) > max_length:
             excluded += 1
             continue
         examples.append(encoded)
         used.append(row)
+    return examples, used, excluded
+
+
+def rft_terminal_targets(examples, tokenizer):
+    stop_ids = configured_stop_ids(tokenizer)
+    if len(stop_ids) != 2 or not examples:
+        raise ValueError('source RFT dual-stop requires two verified stop IDs and eligible rationale labels')
+    stops = []
+    for row in examples:
+        validate_labeled_sequence(row)
+        terminals = [pos for pos, kind in enumerate(row.target_kinds) if kind == TURN_END]
+        if (terminals != [len(row.labels) - 1] or row.labels[terminals[0]] != stop_ids[0]
+                or terminals[0] <= len(row.prompt_ids)):
+            raise ValueError('source RFT dual-stop requires exactly one existing shifted final native turn-end per example')
+        stops.append({'label_index': terminals[0], 'predicting_logit_index': terminals[0] - 1,
+                      'label_id': row.labels[terminals[0]], 'assistant_labels': row.assistant_tokens,
+                      'prompt_labels_masked': len(row.prompt_ids)})
+    return {'stop_ids': list(stop_ids), 'stop_targets': len(stops), 'positions': stops,
+            'identity_sha256': digest([(row.input_ids, row.labels, row.target_kinds) for row in examples])}
+
+
+def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
+    if args.checkpoint_kind != 'base' or args.source != 'actual-learning' or not 1 <= args.rft_epochs <= 2:
+        raise ValueError('source-arithmetic RFT requires original Base and one or two passes on the verified train-only pool')
+    kept, preview = source_rationale_review(args, rows, reviewable, reward_rows=reward_rows)
+    if not kept:
+        raise ValueError('no source-attested natural-EOS rationale survived the RFT review')
+    torch, device, model, tokenizer, eos, targets = open_training_checkpoint(args, model_dir, template)
+    examples, used, excluded = source_rft_examples(kept, tokenizer, min(model.config.max_position_embeddings, 2048))
     chosen, tokens = [], 0
     for index in list(range(len(examples))) * args.rft_epochs:
         length = examples[index].assistant_tokens
@@ -820,6 +844,8 @@ def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
     steps = [[[index] for index in chosen[position:position + 4]] for position in range(0, len(chosen), 4)]
     if not steps:
         raise ValueError('no reviewed rationale fits the tokenizer or supervised-token budget')
+    termination = (rft_terminal_targets([examples[index] for index in chosen], tokenizer)
+                   if args.rft_end_supervision == 'dual-stop' else None)
     probe_question = used[chosen[0]]['question']
     before = fingerprint(torch, model, prompt_tokens(tokenizer, probe_question)[:24])
     args.output.mkdir(mode=0o700, parents=True)
@@ -829,10 +855,12 @@ def source_rft(args, rows, model_dir, template, reviewable, reward_rows):
         raise ValueError('source review changed before the first update')
     training = train_model(torch, model, examples, steps, tokenizer,
                            {'warmup_fraction': 0.03, 'weight_decay': 0.01, 'max_grad_norm': 1.0,
-                            'gradient_checkpointing': True}, args.learning_rate, device, 'bf16')
+                            'gradient_checkpointing': True}, args.learning_rate, device, 'bf16',
+                           end_supervision=args.rft_end_supervision)
     if training['assistant_loss_tokens'] != tokens or training['optimizer_steps'] != len(steps):
         raise ValueError('actual RFT differs from the frozen source-reviewed training plan')
     return {'loss_type': 'causal_lm_token_mean', 'training': training, 'rationale_review': review,
+            'end_supervision': args.rft_end_supervision, 'termination_targets': termination,
             'encoding_exclusions': excluded, 'planned_passes': args.rft_epochs, 'supervised_token_cap': args.training_token_budget,
             'actual_exposures': len(chosen), 'unique_reviewed_traces_exposed': len(set(chosen)),
             'training_examples_sha256': digest([used[index]['id'] for index in chosen]), 'lora': LORA, 'lora_targets': targets,
@@ -1128,6 +1156,8 @@ def cli(argv=None):
                                    help='pinned independent arithmetic-agent approvals for source-only RFT')
         source_review.add_argument('--independent-proofs', nargs=2, metavar=('JSONL', 'SHA256'),
                                    help='pinned evidence for the independent source review')
+        source_review.add_argument('--rft-end-supervision', choices=('template','dual-stop'), default='template',
+                                   help='dual-stop replaces only the loss on an existing native turn-end label')
     rft_parser.add_argument('--rft-epochs', type=int, default=1)
     continued.add_argument('--decisions', type=Path, required=True, help='same reviews for both paired arms')
     for supervised in (rft_parser, continued):
@@ -1163,6 +1193,9 @@ def cli(argv=None):
         proofs = getattr(args, 'independent_proofs', None)
         if bool(independent) != bool(proofs) or independent and not (source_rft_mode or args.action == 'rationale-audit'):
             raise ValueError('independent RFT requires both pinned agent approvals and proofs in source-review mode')
+        if getattr(args, 'rft_end_supervision', 'template') == 'dual-stop' and not (
+                source_rft_mode or args.action == 'rationale-audit'):
+            raise ValueError('RFT dual-stop requires the independently audited Base source RFT mode')
         if training:
             experiment_id = args.experiment_id or f"SC-{args.action.upper()}"
             update_cap = MAX_SOURCE_RFT_UPDATES if source_rft_mode else MAX_UPDATES
@@ -1179,7 +1212,13 @@ def cli(argv=None):
         if args.action == 'rationale-audit':
             if args.source != 'actual-learning' or report.get('question_identity') != IDENTITY_VERSION:
                 raise ValueError('source-arithmetic review requires the verified actual-learning pool')
-            _, evidence = source_rationale_review(args, rows, reviewable, evidence_path=args.evidence, reward_rows=reward_rows)
+            kept, evidence = source_rationale_review(args, rows, reviewable, evidence_path=args.evidence, reward_rows=reward_rows)
+            if args.rft_end_supervision == 'dual-stop':
+                tokenizer, _ = local_tokenizer(model_dir, template)
+                examples, used, excluded = source_rft_examples(kept, tokenizer, 2048)
+                evidence.update(encoding_exclusions=excluded, training_examples_sha256=digest([row['id'] for row in used]),
+                                assistant_tokens=sum(row.assistant_tokens for row in examples),
+                                termination_targets=rft_terminal_targets(examples, tokenizer))
             return {'status': 'CPU_RATIONALE_AUDIT', 'optimizer_updates': 0, 'ledger_sha256': report['ledger_sha256'], **evidence}
         if training and report.get('question_identity') != IDENTITY_VERSION:
             raise ValueError('legacy rollouts remain available for CPU review only; training needs a newly frozen canonical pool')
