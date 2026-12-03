@@ -22,7 +22,8 @@ import sc_train
 from sc_rollouts import verified_checkpoint
 from sc_train import (BASE_ID, BASE_WEIGHTS_SHA256, MODEL_NAME, encode_row, fingerprint, install_adapter,
                       read_object, sha, train_model, verify_base)
-from sta324.sc_arch_rollouts import (MAX_UPDATES, Generated, RolloutStore, audit, bounded_training_plan, canonical_answer,
+from sta324.sc_arch_rollouts import (MAX_UPDATES, REWARD_VERSION, SUPPORTED_REWARD_VERSIONS, Generated, RolloutStore,
+                                    audit, bounded_training_plan, canonical_answer,
                                     collect, completion_record, digest, generation_record, offline_reward, question_key,
                                     reviewed_training_rows, settings, terminal_box, text_hash)
 from sta324.sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives
@@ -300,9 +301,9 @@ def collect_run(args, rows, source, model_dir, template, parent):
 
     with RolloutStore(args.output / "rollouts.sqlite3", contract) as store:
         verify_raw = raw_verifier(tokenizer, eos)
-        audit(rows, store, verify_raw=verify_raw)
+        audit(rows, store, verify_raw=verify_raw, reward_version=args.reward_version)
         collect(rows, store, generate)
-        report, _ = audit(rows, store, verify_raw=verify_raw)
+        report, _ = audit(rows, store, verify_raw=verify_raw, reward_version=args.reward_version)
     decision = report['outcomes']
     comparison = {'correct': sum(decision.get(key, 0) for key in ('correct','correct_literal_none','correct_explicit_underdetermination')),
                   'denominator': len(rows)} if greedy else {}
@@ -341,7 +342,8 @@ def offline(args, rows, source, parent, model_dir, template):
     export_attempt = reward_rows.append if want_attempts else None
     with RolloutStore(path, contract, readonly=True) as store:
         report, reviewable = audit(rows, store, verify_raw=raw_verifier(tokenizer, eos), on_reward=export_attempt,
-                                   render_missing=lambda question: render_prompt(tokenizer, question))
+                                   render_missing=lambda question: render_prompt(tokenizer, question),
+                                   reward_version=getattr(args, "reward_version", REWARD_VERSION))
     if sha(path) != ledger_hash:
         raise ValueError("the rollout ledger changed during offline verification")
     return {**report, "ledger_sha256": ledger_hash}, reviewable, reward_rows
@@ -913,7 +915,8 @@ def grpo_rollout_hook(rows, store, make_generate, encode_prompt, eos, args):
                 store.settle(key, index, None)
                 raise
             store.settle(key, index, record)
-            reward = offline_reward(row, record)
+            reward = offline_reward(row, record,
+                                    reward_version=getattr(args, "reward_version", REWARD_VERSION))
             unscorable += reward.value is None
             rewards.append(reward.value)
             ids.append(sample.ids)
@@ -934,6 +937,8 @@ class RewardWarningFilter(logging.Filter):
 
 
 def verify_grpo_admission(args, report):
+    if report.get("reward_version", REWARD_VERSION) != getattr(args, "reward_version", REWARD_VERSION):
+        raise ValueError("offline and online GRPO must use the same frozen reward version")
     if report.get('question_identity') != IDENTITY_VERSION:
         raise ValueError('legacy or development rollout evidence cannot admit optimizer updates; use a newly frozen canonical pool')
     online = {"seed": args.seed, "attempts_per_question": args.generations, "max_tokens": args.max_tokens,
@@ -941,7 +946,8 @@ def verify_grpo_admission(args, report):
     if report["sampling"] != online:
         raise ValueError("GRPO requires offline and online sampling parameters with the same group size and token cap")
     if args.min_mixed_groups < 1 or report["fully_scored_mixed_groups"] < args.min_mixed_groups:
-        raise ValueError("GRPO requires at least one fully scored offline group with mixed mathematical rewards")
+        raise ValueError(f"GRPO requires {args.min_mixed_groups} fully scored offline groups with mixed mathematical rewards; "
+                         f"verified {report['fully_scored_mixed_groups']}")
 
 
 def fully_scored_mixed_questions(rows, report):
@@ -1000,6 +1006,7 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
     lookup = {row["question"]: row for row in online_rows}
     contract = {**budget, "source": source, "checkpoint": parent, "eos_ids": eos, "kind": "grpo-online",
                 "loss_type": args.loss_type, "trl": actual_trl, "planned_updates": max_steps,
+                "reward_version": args.reward_version,
                 'question_identity': IDENTITY_VERSION,
                 'available_online_groups': len(online_rows),
                 "selected_ids_sha256": digest([canonical_question_id(row) for row in online_rows])}
@@ -1009,7 +1016,7 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
         rewards = []
         for question, ids in zip(prompts, completion_ids, strict=True):
             record = completion_record(ids, decode_completion(tokenizer, ids, eos), eos, args.max_tokens)
-            checked = offline_reward(lookup[question], record)
+            checked = offline_reward(lookup[question], record, reward_version=args.reward_version)
             rewards.append(checked.value)
         if any(value is None for value in rewards):
             raise ValueError("GRPO rejected unscoreable reward values before computing group advantages")
@@ -1093,7 +1100,8 @@ def grpo(args, rows, source, parent, model_dir, template, offline_report):
         finally:
             model.generation_config.eos_token_id = original_eos
             trl_logger.removeFilter(redact)
-        online_report, _ = audit(online_rows, store, verify_raw=raw_verifier(tokenizer, eos))
+        online_report, _ = audit(online_rows, store, verify_raw=raw_verifier(tokenizer, eos),
+                                 reward_version=args.reward_version)
     if incomplete is not None:
         incomplete.update(online_rollout=online_report, telemetry_sha256=sha(telemetry) if telemetry.is_file() else None)
         sc_train.write_object(args.output / 'partial-report.json', incomplete)
@@ -1116,6 +1124,8 @@ def cli(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--source", choices=("d0", "solo", 'actual-learning'), required=True)
+    shared.add_argument("--reward-version", choices=SUPPORTED_REWARD_VERSIONS, default=REWARD_VERSION,
+                        help="frozen offline evaluator, also used for online GRPO rewards")
     shared.add_argument("--prepared", type=Path, required=True)
     shared.add_argument("--approval", type=Path, required=True)
     shared.add_argument("--pool-manifest-sha256")
