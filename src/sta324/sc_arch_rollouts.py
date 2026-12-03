@@ -12,9 +12,10 @@ import unicodedata
 from . import evaluation
 from .evaluation import UNANSWERABLE_REFERENCE, _normalized, _number
 from .sc_sampling import _explicit_answer
+from .sc_question_identity import IDENTITY_VERSION, canonical_question_id, canonical_representatives, split_options
 
 
-REWARD_VERSION = "strict-terminal-binary-math-v5"
+REWARD_VERSION = "strict-terminal-binary-math-v6"
 MAX_ATTEMPTS = 8
 MAX_UPDATES = 20
 ROLE_TOKEN = re.compile(r"<\|[^<>\n]*\|>")
@@ -32,6 +33,50 @@ _INEXACT_CLAIM = re.compile(
 _ALTERNATIVE = re.compile(r"\s+(?:or|and)\s+", re.IGNORECASE)
 _CORRECTION_LEAD = re.compile(r"^(?:actually|finally|however|instead)[, \t]+", re.IGNORECASE)
 _BEFORE_BOX_ALTERNATIVE = re.compile(r"\s+(?:or|and|but|then|versus)\s*[$*]*\s*$", re.IGNORECASE)
+_DISPLAY = re.compile(r"\\\[.*?\\\]|\\\(.*?\\\)|\$\$.*?\$\$", re.DOTALL)
+_OPTION_AMOUNT = re.compile(r"^(?:option\s+)?([A-H])[.)]\s*(.+)$")
+_NAMED_ANSWER = re.compile(r"^(?:(?:therefore|thus|hence|so)[, \t]+)?(?:the[ \t]+)?"
+                           r"(?:correct[ \t]+(?:answer|option)|final[ \t]+answer)\s*(?::|=|\bis\b)\s*(.*)$",
+                           re.IGNORECASE)
+_PROPERTY_ANSWER = re.compile(r"^(?:(?:therefore|thus|hence|so)[, \t]+)?(?:the\s+)?"
+                              r"(?P<subject>[^.:=]{1,140}?)(?:\s+(?:is|are|consumes|uses|costs|produces|delivers|generates|draws)|\s*:)\s*:?\s*"
+                              r"(?P<amount>.+)$", re.IGNORECASE | re.DOTALL)
+_PROPERTY = re.compile(r"\b(probability|chance|payment[s]?|energy|consumption|duration|distance|cost)\b",
+                       re.IGNORECASE)
+_PROPERTY_KIND = {'chance': 'probability', 'consumption': 'energy', 'payments': 'payment'}
+_SCOPE_WORDS = {'a', 'an', 'the', 'of', 'that', 'to', 'for', 'randomly', 'given', 'certain', 'each', 'it'}
+_SAMPLE_SPACE = re.compile(r'\b(?:from|in)\s+(?:(?:the|a|this)\s+)?(?:given\s+|following\s+)?'
+                           r'(?:set|sample|list)\b', re.IGNORECASE)
+_REFUSAL = re.compile(r"^(?:i|we|the assistant)\s+(?:cannot|can not|can't|am unable to|are unable to)\s+"
+                      r"(?:determine|calculate|answer|solve|find)\b", re.IGNORECASE)
+_UNDERDETERMINED = re.compile(r"^(?:(?:there is\s+)?(?:insufficient|not enough)\s+(?:information|data)\b"
+                             r"|(?:there is\s+)?no unique\s+(?:answer|solution|result)\b"
+                             r"|(?:the\s+)?(?:problem|question)\s+is\s+underdetermined\b)", re.IGNORECASE)
+_META_FOOTER = re.compile(r"^(?:(?:this|the)\s+(?:solution|response|assistant|(?:final\s+)?(?:user-facing\s+)?"
+                          r"(?:reply|answer))\s+(?:ensures?|is|has|should|must)\b)"
+                          r"(?!.*\d)(?=.*\b(?:written|presented|stated|explained|provided|clear(?:ly)?|boxed)\b).*$",
+                          re.IGNORECASE | re.DOTALL)
+_UNITS = {"wh": ("energy", 1), "watt-hour": ("energy", 1), "watt-hours": ("energy", 1),
+          "kwh": ("energy", 1000), "kilowatt-hour": ("energy", 1000), "kilowatt-hours": ("energy", 1000),
+          "w": ("power", 1), "watt": ("power", 1), "watts": ("power", 1),
+          "kw": ("power", 1000), "kilowatt": ("power", 1000), "kilowatts": ("power", 1000),
+          "second": ("time", 1), "seconds": ("time", 1), "minute": ("time", 60), "minutes": ("time", 60),
+          "hour": ("time", 3600), "hours": ("time", 3600), "day": ("time", 86400), "days": ("time", 86400),
+          "usd": ("usd", 1), "dollar": ("usd", 1), "dollars": ("usd", 1), "eur": ("eur", 1)}
+_UNIT_WORDS = "|".join(re.escape(unit) for unit in sorted(_UNITS, key=len, reverse=True))
+_MEASURE = re.compile(rf"(?P<value>.+?)\s*(?P<unit>{_UNIT_WORDS})(?=\b)(?P<suffix>.*)$", re.IGNORECASE)
+_TARGET_UNIT = re.compile(rf"\b(?:how\s+many|measured\s+in)\s+({_UNIT_WORDS})\b", re.IGNORECASE)
+_ENERGY_WINDOW = re.compile(r"(?:\s+of\s+energy)?(?:\s+(?:in|over)\s+\d+\s+(?:days?|hours?|minutes?))?\s*$",
+                            re.IGNORECASE)
+_DURATION = re.compile(r"\b(?:for|over|in)\s+([1-9]\d*)\s+(days?|hours?|minutes?|seconds?)\b", re.IGNORECASE)
+_CURRENCY_PERIOD = re.compile(r"\s+every\s+(?P<count>[1-9]\d*|[A-Za-z]+)\s+months?$", re.IGNORECASE)
+_CADENCE = r'(?:semi[- ]?annual(?:ly)?|quarterly|monthly|annual(?:ly)?|yearly|per year)'
+_PERIOD_WORD = re.compile(rf'\b{_CADENCE}\b', re.IGNORECASE)
+_SOURCE_CADENCE = re.compile(rf'\b(?:paid|payable|payments?\s+(?:are|is|made))\s+({_CADENCE})\b', re.IGNORECASE)
+_REQUEST_CLAUSE = re.compile(r'(?:^|[.!?,;]\s+)((?:what|how much|how many|how far|how long|find|calculate|determine|give)\b[^?]*)(?:\?|$)',
+                             re.IGNORECASE)
+_CARDINALS = {word: n for n, word in enumerate(("zero", "one", "two", "three", "four", "five", "six", "seven",
+                                              "eight", "nine", "ten", "eleven", "twelve"))}
 
 
 def digest(value):
@@ -53,6 +98,28 @@ class Reward:
     outcome: str
     explicit_final: bool = False
     reasoning_key: str | None = None
+    declaration: dict | None = None
+    calculation: dict | None = None
+
+
+@dataclass(frozen=True)
+class Statement:
+    value: tuple | None
+    unit: str | None
+    option: str | None
+    period_months: int | None
+    quantity_window_seconds: int | None
+    property: str | None
+    subject: str | None
+    span: tuple[int, int]
+    raw: str
+
+    def evidence(self):
+        return {"start": self.span[0], "end": self.span[1], "raw_sha256": text_hash(self.raw),
+                "type": self.value[0] if self.value else None, "unit": self.unit,
+                "option": self.option, "period_months": self.period_months,
+                "quantity_window_seconds": self.quantity_window_seconds, "property": self.property,
+                'subject': self.subject}
 
 
 def canonical_answer(text):
@@ -177,6 +244,368 @@ def terminal_answer(text):
     return answer, "\n".join(explanation), None
 
 
+def qualified_value(text):
+    clean = re.sub(r"\\(?:text|mathrm)\{([^{}]*)\}", r" \1 ", text.strip().rstrip(".。"))
+    clean = re.sub(r"\\[,;!]", " ", clean).replace("**", "").strip()
+    clean = _normalized(clean)
+    option = _OPTION_AMOUNT.match(clean)
+    label = option[1] if option else None
+    if option:
+        clean = option[2]
+    unit, period, window = None, None, None
+    timing = _CURRENCY_PERIOD.search(clean)
+    if timing:
+        amount = timing['count'].lower()
+        period = int(amount) if amount.isdecimal() else _CARDINALS.get(amount)
+        if not period:
+            return None
+        clean = clean[:timing.start()]
+    currency = re.match(r"^\\?([$€])\s*(.+)$", clean)
+    if currency:
+        unit = 'usd' if currency[1] == '$' else 'eur'
+        clean = currency[2]
+    elif measured := _MEASURE.fullmatch(clean):
+        candidate_unit = measured['unit'].lower()
+        suffix = measured['suffix']
+        if not suffix.strip() or _UNITS[candidate_unit][0] == 'energy' and _ENERGY_WINDOW.fullmatch(suffix):
+            unit, clean = candidate_unit, measured['value']
+            duration = _DURATION.search(suffix)
+            if duration:
+                window = int(duration[1]) * _UNITS[duration[2].casefold()][1]
+    candidate = canonical_answer(clean)
+    if candidate is None or (unit is not None or period is not None) and candidate[0] != 'numeric':
+        return None
+    return candidate, unit, label, period, window
+
+
+def statement_clauses(text):
+    head, separator, final = text.rpartition('</think>')
+    offset = len(head) + len(separator)
+    protected = [match.span() for match in _DISPLAY.finditer(final)]
+    start = 0
+    for boundary in _CLAUSE_BOUNDARY.finditer(final):
+        left, right = boundary.span()
+        if any(begin < left < end for begin, end in protected):
+            continue
+        if re.search(r'(?:^|\W)[A-H]\.$', final[max(0, left-3):left]) and re.match(r'[-+−$€\\\d]', final[right:]):
+            continue
+        raw = final[start:left]
+        if raw.strip():
+            yield offset + start + len(raw) - len(raw.lstrip()), offset + left - len(raw) + len(raw.rstrip()), raw.strip()
+        start = right
+    raw = final[start:]
+    if raw.strip():
+        yield offset + start + len(raw) - len(raw.lstrip()), offset + len(final.rstrip()), raw.strip()
+
+
+def claim_fingerprint(statement):
+    if statement.unit is None:
+        return statement.value
+    family, scale = _UNITS[statement.unit]
+    return family, statement.value[1] * scale
+
+
+def period_months(word):
+    normalized_word = re.sub(r'[- ]', '', word.casefold())
+    if normalized_word.startswith('semiannual'):
+        return 6
+    return {'quarterly': 3, 'monthly': 1}.get(normalized_word, 12)
+
+
+def target_bound_period(row):
+    if 'answer_period_months' in row:
+        value = row['answer_period_months']
+        return value if type(value) is int and value > 0 else None
+    stem, _ = split_options(row.get('question', ''))
+    request = _REQUEST_CLAUSE.search(' '.join(stem.split()))
+    if request is None:
+        return None
+    target = re.split(r'\b(?:for|given|if|when|on)\b', request[1], maxsplit=1, flags=re.IGNORECASE)[0]
+    explicit = {period_months(match[0]) for match in _PERIOD_WORD.finditer(target)}
+    if explicit:
+        return next(iter(explicit)) if len(explicit) == 1 else None
+    if (re.search(r'\b(?:coupon payments?|each payment|per payment|periodic payments?)\b', target, re.I)
+            and not re.search(r'\b(?:total|aggregate|principal|yield|rate|lifetime)\b', target, re.I)):
+        cadences = {period_months(match[1]) for match in _SOURCE_CADENCE.finditer(stem)}
+        return next(iter(cadences)) if len(cadences) == 1 else None
+    return None
+
+
+def scope_tokens(text):
+    words = re.findall(r'\b[a-zA-Z0-9_]+\b', text.casefold())
+    return tuple(word for word in words if word not in _SCOPE_WORDS)
+
+
+def contains_scope(phrase, body):
+    return bool(phrase) and any(body[start:start + len(phrase)] == phrase for start in range(len(body)))
+
+
+def qualified_scope(subject):
+    if not subject:
+        return ()
+    prop = _PROPERTY.search(subject)
+    if prop:
+        tail = subject[prop.end():]
+        qualifier = re.match(r'\s+(?:of|that|for|from|between)\s+(.+)', tail, flags=re.IGNORECASE)
+        if qualifier is None:
+            return ()
+        subject = qualifier[1]
+    subject = re.sub(r'\s+(?:is|are)\s*[:=\\($\s]*$', '', subject, flags=re.IGNORECASE)
+    subject = _SAMPLE_SPACE.split(subject, maxsplit=1)[0]
+    return scope_tokens(subject)
+
+
+def sample_space(subject):
+    match = _SAMPLE_SPACE.search(subject or '')
+    if match is None:
+        return ()
+    tail = re.sub(r'\s+(?:is|are)\s*[:=\\($\s]*$', '', subject[match.end():], flags=re.IGNORECASE)
+    return tuple(token for token in re.findall(r'[+-]?\d+(?:\.\d+)?|\w+', tail.casefold())
+                 if token not in _SCOPE_WORDS)
+
+
+def property_bound(row, statement, reasoning):
+    if statement.property is None:
+        return True
+    stem, _ = split_options(row.get('question', ''))
+    request = _REQUEST_CLAUSE.search(' '.join(stem.split()))
+    if request is None:
+        return False
+    target = request[1]
+    target_property = _PROPERTY.search(target)
+    target_unit = _TARGET_UNIT.search(target)
+    if target_property:
+        label = target_property[1].casefold()
+        expected = _PROPERTY_KIND.get(label, label)
+    elif target_unit:
+        expected = _UNITS[target_unit[1].casefold()][0]
+    else:
+        return False
+    actual = _PROPERTY_KIND.get(statement.property, statement.property)
+    if actual != expected:
+        return False
+    scope = qualified_scope(statement.subject)
+    target_scope = qualified_scope(target) if target_property else ()
+    if actual == 'probability':
+        declared_space = sample_space(statement.subject)
+        if declared_space and declared_space != sample_space(target):
+            return False
+        if not target_scope or not scope and not contains_scope(target_scope, scope_tokens(reasoning)):
+            return False
+        return not scope or scope == target_scope
+    if scope and target_scope:
+        return contains_scope(scope, target_scope)
+    if scope:
+        return contains_scope(scope, scope_tokens(stem))
+    return not target_scope or contains_scope(target_scope, scope_tokens(reasoning))
+
+
+def extract_statement(text):
+    """Find one terminal claim using only generated text. No question or gold is read here."""
+    provisional, reasoning, legacy_error = terminal_answer(text)
+    if legacy_error == 'unfinished_thinking':
+        return None, reasoning, legacy_error, []
+    clauses = list(statement_clauses(text))
+    candidates = []
+    ambiguous = []
+    heading = None
+    for index, (start, end, raw) in enumerate(clauses):
+        flat = ' '.join(raw.replace('**', '').split())
+        kind, declared, prefix, failure = declared_answer(flat)
+        prop = None
+        subject = None
+        declared_period = None
+        marker = evaluation._ANSWER.match(flat)
+        refusal_text = flat[marker.end():] if marker else flat
+        if _REFUSAL.match(refusal_text) or _UNDERDETERMINED.match(refusal_text):
+            kind, declared, failure = 'claim', refusal_text, None
+        if failure is not None and failure != 'inexact_or_conditional_final':
+            if failure == 'conflicting_finals':
+                ambiguous.append({'start': start, 'end': end, 'raw_sha256': text_hash(text[start:end])})
+            continue
+        if kind is None and (named := _NAMED_ANSWER.fullmatch(flat)):
+            kind, declared = 'claim', named[1]
+        if kind is None and (described := _PROPERTY_ANSWER.fullmatch(flat)):
+            aspect = _PROPERTY.search(described['subject'])
+            measured = qualified_value(described['amount'])
+            if aspect or measured is not None and measured[1] is not None:
+                prop = aspect[1].casefold() if aspect else _UNITS[measured[1]][0]
+                subject = described['subject']
+                kind, declared = 'property', described['amount']
+                if prop in {'payment', 'payments'} and measured is not None:
+                    periods = {period_months(match[0]) for match in _PERIOD_WORD.finditer(described['subject'])}
+                    if len(periods) == 1 and measured[3] is None:
+                        declared_period = next(iter(periods))
+                    else:
+                        declared_period = None
+        if kind == 'box' and (aspect := _PROPERTY.search(prefix)):
+            prop = aspect[1].casefold()
+            subject = prefix
+        if kind is None and _REFUSAL.match(flat):
+            kind, declared = 'claim', flat
+        if (not declared and kind == 'claim' or
+                _PROPERTY.search(flat) is not None and re.search(r'\b(?:is|are)\s*:$', flat, re.I)):
+            heading_aspect = _PROPERTY.search(flat)
+            heading = (start, index, heading_aspect[1].casefold() if heading_aspect else None, flat)
+            continue
+        if kind is None and heading is not None and heading[1] == index - 1:
+            start, _, prop, subject = heading
+            kind, declared = 'claim', flat
+        if kind is None and index == len(clauses) - 1:
+            declared = flat
+        typed = qualified_value(declared) if declared else None
+        refusal = declared and (_REFUSAL.match(declared) or _UNDERDETERMINED.match(declared))
+        if typed is None and not refusal:
+            continue
+        if failure == 'inexact_or_conditional_final' or _INEXACT_CLAIM.search(declared) and not refusal:
+            if index == len(clauses) - 1:
+                return None, reasoning, 'inexact_or_conditional_final', [
+                    {'start': start, 'end': end, 'raw_sha256': text_hash(text[start:end])}]
+            continue
+        if refusal:
+            statement_kind = 'underdetermined' if _UNDERDETERMINED.match(declared) else 'refusal'
+            typed = ((statement_kind, None), None, None, None, None)
+        elif declared_period is not None:
+            typed = (*typed[:3], declared_period, typed[4])
+        candidates.append((index, Statement(*typed, prop, subject, (start, end), text[start:end]), kind, prefix))
+
+    evidence = ambiguous + [item[1].evidence() for item in candidates]
+    if legacy_error == 'conflicting_finals' or ambiguous:
+        return None, reasoning, 'conflicting_finals', evidence
+    if candidates:
+        index, current, kind, prefix = candidates[-1]
+        tail = clauses[index + 1:]
+        if not tail or all(_META_FOOTER.fullmatch(' '.join(raw.replace('**', '').split())) for _, _, raw in tail):
+            for _, earlier, previous_kind, _ in candidates[:-1]:
+                if earlier.value[0] in {'refusal', 'underdetermined'} or current.value[0] in {'refusal', 'underdetermined'}:
+                    if earlier.value != current.value:
+                        return None, reasoning, 'conflicting_finals', evidence
+                if previous_kind in {'claim', 'box'} and kind in {'claim', 'box'} or (
+                    earlier.property is not None and earlier.property == current.property or
+                    earlier.unit is not None and current.unit is not None and
+                    _UNITS[earlier.unit][0] == _UNITS[current.unit][0]
+                ):
+                    both_units = earlier.unit is not None and current.unit is not None
+                    if (claim_fingerprint(earlier) != claim_fingerprint(current) if both_units
+                        else earlier.value != current.value):
+                        return None, reasoning, 'conflicting_finals', evidence
+            if current.span[0] > 0:
+                reasoning = text[:current.span[0]]
+            return current, reasoning or prefix, None, evidence
+    if provisional is not None and (typed := qualified_value(provisional)):
+        start = text.rfind(provisional)
+        if start >= 0:
+            end = start + len(provisional)
+            return Statement(*typed, None, None, (start, end), text[start:end]), reasoning, None, evidence
+    return None, reasoning, legacy_error or 'unverifiable_prediction', evidence
+
+
+def reference_value(row):
+    gold = row.get('answer')
+    if gold is None or isinstance(gold, str) and not gold.strip():
+        return None, None, 'missing_reference'
+    if row.get('reference_trusted') is False:
+        return None, None, 'unverifiable_reference'
+    typed = qualified_value(gold) if isinstance(gold, str) else None
+    if typed is None and isinstance(gold, str) and evaluation._BOX.match(_normalized(gold)):
+        boxed, value, prefix, failure = terminal_box(_normalized(gold))
+        if boxed and not prefix.strip() and failure is None and value:
+            typed = qualified_value(value)
+    if typed is None:
+        return None, None, 'unverifiable_reference'
+    expected, unit, _, _, _ = typed
+    stem, choices = split_options(row.get('question', ''))
+    explicit_unit = row.get('answer_unit')
+    if explicit_unit is not None and (not isinstance(explicit_unit, str) or explicit_unit.casefold() not in _UNITS):
+        return None, None, 'unverifiable_reference'
+    if explicit_unit:
+        unit = explicit_unit.casefold()
+    elif unit is None and (target := _TARGET_UNIT.search(stem)):
+        unit = target[1].casefold()
+    elif unit is None and re.search(r'\b(?:payments?|prices?|fare|cost)\b', stem, re.I) and not re.search(r'\bhow many\b', stem, re.I):
+        if '$' in stem and '€' not in stem:
+            unit = 'usd'
+        elif '€' in stem and '$' not in stem:
+            unit = 'eur'
+    if unit is None and choices:
+        types = {qualified_value(choice)[1] if qualified_value(choice) else None for choice in choices.values()}
+        if len(types) == 1:
+            unit = types.pop()
+    return expected, unit, None
+
+
+def comparison_value(value, unit, implied_unit):
+    if value[0] != 'numeric' or (unit or implied_unit) is None:
+        return value
+    family, scale = _UNITS[unit or implied_unit]
+    return family, value[1] * scale
+
+
+def exact_calculation(left, right):
+    def serialize(datum):
+        kind, value = datum
+        if value is None:
+            return [kind, None]
+        components = value if isinstance(value, tuple) else (value,)
+        return [kind, [[component.numerator, component.denominator] for component in components]]
+
+    return {'candidate': serialize(left), 'reference': serialize(right), 'relation': 'exact_rational_equal'}
+
+
+def compare_statement(row, statement, reasoning):
+    expected, expected_unit, failure = reference_value(row)
+    evidence = statement.evidence()
+    if failure:
+        return Reward(None, failure, declaration=evidence)
+    if not property_bound(row, statement, reasoning):
+        return Reward(None, 'target_property_unbound', declaration=evidence)
+    if statement.option is not None:
+        _, choices = split_options(row.get('question', ''))
+        option = qualified_value(choices[statement.option]) if statement.option in choices else None
+        if option is None:
+            return Reward(None, 'unbound_option', declaration=evidence)
+        if comparison_value(option[0], option[1], expected_unit) != comparison_value(statement.value, statement.unit, expected_unit):
+            return Reward(None, 'conflicting_option_amount', declaration=evidence)
+    if statement.value[0] in {'refusal', 'underdetermined'}:
+        if expected[0] == 'literal_none' and statement.value[0] == 'refusal':
+            return Reward(None, 'capability_refusal_not_unanswerability', declaration=evidence)
+        value = int(expected[0] == 'literal_none')
+        return Reward(value, 'correct_explicit_underdetermination' if value else 'explicit_task_failure', True,
+                      declaration=evidence, calculation={'relation': 'statement_vs_reference_type', 'reference_type': expected[0]})
+    if statement.value[0] != expected[0] and 'literal_none' not in {statement.value[0], expected[0]}:
+        return Reward(None, 'answer_type_mismatch', declaration=evidence)
+    if statement.unit is not None and expected_unit is None:
+        return Reward(None, 'reference_unit_or_scope_unknown', declaration=evidence)
+    if statement.period_months is not None:
+        expected_period = target_bound_period(row)
+        if expected_period is None:
+            return Reward(None, 'reference_unit_or_scope_unknown', declaration=evidence)
+        if statement.period_months != expected_period:
+            return Reward(0, 'wrong_payment_period', True, declaration=evidence,
+                          calculation={'relation': 'payment_period_months_equal', 'candidate': statement.period_months,
+                                       'reference': expected_period})
+    if statement.quantity_window_seconds is not None:
+        stem, _ = split_options(row.get('question', ''))
+        windows = {int(match[1]) * _UNITS[match[2].casefold()][1] for match in _DURATION.finditer(stem)}
+        if len(windows) != 1:
+            return Reward(None, 'reference_unit_or_scope_unknown', declaration=evidence)
+        if statement.quantity_window_seconds not in windows:
+            return Reward(0, 'wrong_quantity_time_scope', True, declaration=evidence,
+                          calculation={'relation': 'duration_seconds_equal', 'candidate': statement.quantity_window_seconds,
+                                       'reference': next(iter(windows))})
+    actual = comparison_value(statement.value, statement.unit, expected_unit)
+    reference = comparison_value(expected, expected_unit, expected_unit)
+    calculation = exact_calculation(actual, reference)
+    if actual != reference:
+        outcome = 'false_explicit_none' if statement.value[0] == 'literal_none' else (
+            'numeric_for_none' if expected[0] == 'literal_none' else 'wrong_unit_dimension' if actual[0] != reference[0] else 'wrong_answer')
+        return Reward(0, outcome, True, declaration=evidence, calculation=calculation)
+    key = normalized(reasoning)
+    outcome = 'correct_literal_none' if expected[0] == 'literal_none' else 'correct'
+    return Reward(1, outcome, True, text_hash(key) if any(c.isalnum() for c in key) else None,
+                  evidence, calculation)
+
+
 def offline_reward(row, record):
     """Never promote truncated, malformed or conflicting finals to training positives."""
     if record["finish"] == "length":
@@ -193,31 +622,10 @@ def offline_reward(row, record):
     if text.count("<think>") != text.count("</think>"):
         return Reward(None, "unfinished_thinking")
     try:
-        answer, reasoning, failure = terminal_answer(text)
+        statement, reasoning, failure, evidence = extract_statement(text)
         if failure:
-            return Reward(None, failure)
-        predicted = canonical_answer(answer)
-        if predicted is None:
-            return Reward(None, "unverifiable_prediction")
-        reference = row.get("answer")
-        if reference is None or isinstance(reference, str) and not reference.strip():
-            return Reward(None, "missing_reference")
-        expected = canonical_answer(reference)
-        if expected is None and isinstance(reference, str) and evaluation._BOX.match(_normalized(reference)):
-            boxed, value, prefix, bad_box = terminal_box(_normalized(reference))
-            if boxed and not prefix.strip() and bad_box is None:
-                expected = canonical_answer(value)
-        if expected is None:
-            return Reward(None, "unverifiable_reference")
-        if predicted[0] != expected[0] and "literal_none" not in {predicted[0], expected[0]}:
-            return Reward(None, "answer_type_mismatch")
-        if predicted != expected:
-            outcome = "false_explicit_none" if predicted[0] == "literal_none" else (
-                "numeric_for_none" if expected[0] == "literal_none" else "wrong_answer")
-            return Reward(0, outcome, True)
-        key = normalized(reasoning)
-        outcome = "correct_literal_none" if expected[0] == "literal_none" else "correct"
-        return Reward(1, outcome, True, text_hash(key) if any(c.isalnum() for c in key) else None)
+            return Reward(None, failure, declaration={'candidates': evidence} if evidence else None)
+        return compare_statement(row, statement, reasoning)
     except Exception:
         # A verifier error is missing evidence. It must not be used as a negative.
         return Reward(None, "checker_failed")
@@ -234,6 +642,24 @@ def legacy_assessment(row, text):
         return {"extracted_answer": answer, "correct": correct, "status": "correct" if correct else "incorrect"}
     except Exception:
         return {"extracted_answer": None, "correct": None, "status": "checker_failed"}
+
+
+def reward_category(reward, generation_state='complete'):
+    if generation_state != 'complete' or reward.outcome in {'generation_failed', 'checker_failed'}:
+        return 'infrastructure_or_verification_exception'
+    if reward.outcome == 'truncated':
+        return 'truncation'
+    if reward.outcome in {'explicit_task_failure', 'false_explicit_none'}:
+        return 'explicit_task_failure'
+    if reward.value == 0:
+        return 'mathematical_error'
+    if reward.value == 1:
+        return 'mathematically_correct'
+    if reward.outcome.startswith('conflicting'):
+        return 'disputed_claim'
+    if reward.outcome in {'missing_reference', 'unverifiable_reference', 'reference_unit_or_scope_unknown'}:
+        return 'reference_unverified'
+    return 'parser_unknown'
 
 
 def completion_record(ids, text, stops, max_tokens):
@@ -343,11 +769,16 @@ def settings(*, seed, attempts, max_tokens, token_budget, temperature, top_p):
             "token_budget": token_budget, "temperature": temperature, "top_p": top_p}
 
 
+def question_key(row, contract):
+    return canonical_question_id(row) if contract.get('question_identity') == IDENTITY_VERSION else row['id']
+
+
 def collect(rows, store, generate):
     """Generate question-only attempts, resuming from the same immutable ledger."""
     for index in range(1, store.contract["attempts_per_question"] + 1):
         for row in rows:
-            status, seed = store.reserve(row["id"], index)
+            key = question_key(row, store.contract)
+            status, seed = store.reserve(key, index)
             if status == "budget":
                 return
             if status == "existing":
@@ -356,9 +787,9 @@ def collect(rows, store, generate):
                 sample = generate(row["question"], store.contract["max_tokens"], seed)
                 record = generation_record(sample, store.contract["eos_ids"], store.contract["max_tokens"])
             except Exception:
-                store.settle(row["id"], index, None)
+                store.settle(key, index, None)
                 raise
-            store.settle(row["id"], index, record)
+            store.settle(key, index, record)
 
 
 def attempt_evidence(row, index, seed, charge, state, record, reward, contract, render_missing):
@@ -371,6 +802,7 @@ def attempt_evidence(row, index, seed, charge, state, record, reward, contract, 
     review_status = "pending" if reward.value == 1 and reward.reasoning_key else (
         "isolated" if reward.value is None else "not_eligible")
     return {"question_id": row["id"], "source_doc_id": row.get("source_doc_id"), "cluster_id": row.get("cluster_id"),
+            "canonical_question_id": canonical_question_id(row),
             "attempt": index, "checkpoint": checkpoint, "checkpoint_sha256": checkpoint_hash,
             "sampling": {"seed": seed, "master_seed": contract["seed"], "max_tokens": contract["max_tokens"],
                          "temperature": contract["temperature"], "top_p": contract["top_p"],
@@ -380,6 +812,7 @@ def attempt_evidence(row, index, seed, charge, state, record, reward, contract, 
             "completion": record["text"] if record else None, "raw_completion": record["raw_text"] if record else None,
             "completion_ids": record["ids"] if record else None,
             "completion_sha256": record["text_sha256"] if record else None,
+            "raw_completion_sha256": text_hash(record['raw_text']) if record else None,
             "generation_state": state, "finish_reason": record["finish"] if record else None,
             "prompt_tokens": len(prompt_ids) if prompt_ids is not None else None,
             "completion_tokens": len(record["ids"]) if record else None,
@@ -387,18 +820,65 @@ def attempt_evidence(row, index, seed, charge, state, record, reward, contract, 
             "charged_completion_tokens": charge,
             "legacy_local_scorer": legacy_assessment(row, record["text"] if record else None),
             "offline_scorer": REWARD_VERSION, "reward": reward.value, "reward_outcome": reward.outcome,
+            'reward_category': reward_category(reward, state),
+            "answer_declaration": reward.declaration, "exact_comparison": reward.calculation,
             "review_status": review_status}
 
 
+def group_accounting(records, attempts_per_question, identity_field):
+    """Keep every charged attempt while admitting only complete G-sized groups."""
+    grouped = defaultdict(list)
+    for row in records:
+        grouped[row[identity_field]].append(row)
+    results = []
+    for key, entries in grouped.items():
+        values = [row['reward'] for row in entries]
+        scored = {value for value in values if value is not None}
+        legacy_ids = {row['question_id'] for row in entries}
+        attempt_indexes = [row['attempt'] for row in entries]
+        if len(legacy_ids) > 1:
+            state = 'alias_exposure_overflow' if len(entries) > attempts_per_question else 'alias_exposure'
+        elif len(set(attempt_indexes)) != len(attempt_indexes) or any(type(index) is not int or
+                not 1 <= index <= attempts_per_question for index in attempt_indexes):
+            state = 'invalid_attempt_sequence'
+        elif len(entries) < attempts_per_question:
+            state = 'incomplete_attempt_group'
+        elif any(row['generation_state'] != 'complete' for row in entries):
+            state = 'infrastructure_attempt_unresolved'
+        elif None in values:
+            state = 'unscorable_group'
+        else:
+            state = 'complete_mixed' if scored == {0, 1} else 'complete_all_correct' if scored == {1} else 'complete_all_wrong'
+        results.append({'identity_sha256': text_hash(key), 'attempts': len(entries),
+                        'historical_attempts': [{'question_id_sha256': text_hash(r['question_id']), 'attempt': r['attempt']}
+                                                for r in entries],
+                        'scored_attempts': sum(value is not None for value in values),
+                        'observed_mixed_scored_subset': scored == {0, 1}, 'status': state,
+                        'structurally_mixed': state == 'complete_mixed',
+                        'prompt_tokens_completed': sum((r.get('prompt_tokens') or 0) for r in entries
+                                                       if r['generation_state'] == 'complete'),
+                        'completion_tokens_completed': sum((r.get('completion_tokens') or 0) for r in entries),
+                        'charged_completion_tokens': sum(r['charged_completion_tokens'] for r in entries),
+                        'unscorable_reasons': dict(Counter(r['reward_outcome'] for r in entries if r['reward'] is None))})
+    totals = Counter(group['status'] for group in results)
+    costs = ('prompt_tokens_completed', 'completion_tokens_completed', 'charged_completion_tokens')
+    return {'group_count': len(results), 'groups_with_scored_attempts': sum(r['scored_attempts'] > 0 for r in results),
+            'observed_mixed_scored_subsets': sum(r['observed_mixed_scored_subset'] for r in results),
+            'fully_scored_groups': sum(totals[key] for key in ('complete_mixed','complete_all_correct','complete_all_wrong')),
+            'fully_scored_mixed_groups': totals['complete_mixed'], 'group_status_counts': dict(totals),
+            'totals': {field: sum(row[field] for row in results) for field in costs}, 'groups': results}
+
+
 def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
-    by_id = {row["id"]: row for row in rows}
+    canonical_representatives(rows, canonical_answer)
+    by_id = {question_key(row, store.contract): row for row in rows}
     if len(by_id) != len(rows):
         raise ValueError("duplicate source IDs")
     outcomes, states, attempts, finishes = Counter(), Counter(), Counter(), Counter()
     math = defaultdict(set)
-    scored = defaultdict(list)
     unique = defaultdict(set)
     approved_check = {}
+    group_records = []
     amount = 0
     total = 0
     for qid, index, seed, charge, state, record in store.rows():
@@ -416,6 +896,10 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
             if on_reward is not None:
                 on_reward(attempt_evidence(by_id[qid], index, seed, charge, state, None, Reward(None, state),
                                            store.contract, render_missing))
+            group_records.append({'question_id': by_id[qid]['id'], 'canonical_question_id': canonical_question_id(by_id[qid]),
+                                  'attempt': index,
+                                  'reward': None, 'reward_outcome': state, 'generation_state': state,
+                                  'charged_completion_tokens': charge})
             continue
         sample = Generated(record["prompt"], record["prompt_ids"], record["ids"], record["text"], record["raw_text"])
         if (record != generation_record(sample, store.contract["eos_ids"], cap)
@@ -434,10 +918,13 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
             outcomes["duplicate_completion"] += 1
         if reward.explicit_final and not duplicate:
             math[qid].add(reward.value)
-        if reward.value is not None:
-            scored[qid].append(reward.value)
         if reward.value == 1 and reward.reasoning_key:
-            approved_check.setdefault((qid, record["text_sha256"]), (record, reward.reasoning_key))
+            approved_check.setdefault((by_id[qid]['id'], record["text_sha256"]), (record, reward.reasoning_key))
+        group_records.append({'question_id': by_id[qid]['id'], 'canonical_question_id': canonical_question_id(by_id[qid]),
+                              'attempt': index,
+                              'reward': reward.value, 'reward_outcome': reward.outcome, 'generation_state': state,
+                              'charged_completion_tokens': charge, 'prompt_tokens': len(record['prompt_ids']),
+                              'completion_tokens': len(record['ids'])})
         if on_reward is not None:
             on_reward(attempt_evidence(by_id[qid], index, seed, charge, state, record, reward,
                                        store.contract, render_missing))
@@ -445,14 +932,17 @@ def audit(rows, store, *, verify_raw=None, on_reward=None, render_missing=None):
         raise ValueError("rollout ledger exceeds the authorized token budget")
     group_outcomes = Counter("mixed" if values == {0, 1} else "all_correct" if values == {1} else "all_wrong"
                              for values in math.values())
-    fully_scored = [values for values in scored.values() if len(values) == store.contract["attempts_per_question"]]
+    legacy_groups = group_accounting(group_records, store.contract['attempts_per_question'], 'question_id')
+    canonical_groups = group_accounting(group_records, store.contract['attempts_per_question'], 'canonical_question_id')
     sampler = {key: store.contract[key] for key in ("seed", "attempts_per_question", "max_tokens",
                                                     "temperature", "top_p", "eos_ids")}
     report = {"states": dict(states), "outcomes": dict(outcomes), "pool_rows": len(rows),
+              'question_identity': store.contract.get('question_identity', 'legacy-row-id'),
               "questions_attempted": len(attempts), "mixed_math_groups": group_outcomes["mixed"],
               "mixed_math_groups_scope": "unique scored completions, including partially scored groups",
-              "fully_scored_groups": len(fully_scored),
-              "fully_scored_mixed_groups": sum(set(values) == {0, 1} for values in fully_scored),
+              "fully_scored_groups": canonical_groups['fully_scored_groups'],
+              "fully_scored_mixed_groups": canonical_groups['fully_scored_mixed_groups'],
+              "legacy_identity_groups": legacy_groups, "canonical_question_groups": canonical_groups,
               "sampling": sampler,
               "math_group_outcomes": dict(group_outcomes), "finish_counts": dict(finishes),
               "no_explicit_math_groups": len(attempts) - len(math),
@@ -485,10 +975,11 @@ def reviewed_training_rows(rows, verifiable, decisions):
             continue
         record, reason = verifiable[key]
         strategy = normalized(strategy)
-        if reason in reasoning[qid] or strategy in strategies[qid] or len(strategies[qid]) >= 2:
+        identity = canonical_question_id(by_id[qid])
+        if reason in reasoning[identity] or strategy in strategies[identity] or len(strategies[identity]) >= 2:
             continue
-        reasoning[qid].add(reason)
-        strategies[qid].add(strategy)
+        reasoning[identity].add(reason)
+        strategies[identity].add(strategy)
         kept.append({**by_id[qid], "completion": record["text"], "id": f"{qid}:{key[1]}"})
     return kept
 
