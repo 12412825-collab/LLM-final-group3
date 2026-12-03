@@ -11,6 +11,6 @@ python experiments/raschka_nokl/pool_preflight.py \
   --pool "$V4_POOL" --sha256 "$V4_POOL_SHA" --release "$V4_RELEASE"
 ```
 
-The answerability view uses `--mode mixed --complete-pairs`. An append-only continuation uses `--parent-pool`, `--parent-pool-sha256` and `--preserve-prefix` with the entire previously sealed initial queue. The expanded runner validates the consumed prefix against the checkpoint's exact prior pool, including extra fields and order. Keep the original pool and its hash for resume. The original PR #14 trainer retains its existing checkpoint signature requirement.
+The answerability view uses `--mode mixed --complete-pairs`. A continuation uses `--parent-pool`, `--parent-pool-sha256` and `--preserve-prefix`. Use the exact previous pool as the comparison input and the checkpoint's attempted-question count as the prefix length. The expanded runner requires that prefix to match, including extra fields and order. A new queue may append independently eligible rows after the prefix. Keep the original pool and hash for resume. The original PR #14 trainer retains its existing checkpoint signature requirement.
 
 The CPU check validates input shape, duplicate identities, scalar encodings, paired layout and the native resume prefix. Provenance and exact mathematical witness replay are independent release steps. Historical checkpoint signatures, training objective, dataset order within previously sealed queues, trainer, and reward entry points use their existing code.
