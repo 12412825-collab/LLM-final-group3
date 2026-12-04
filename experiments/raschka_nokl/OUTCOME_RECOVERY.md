@@ -21,6 +21,20 @@ python "$RUNSPACE/recovery_train.py" --native "$NATIVE" --base "$COURSE_BASE" \
 
 In the matched direct arm pass `direct` as the final argument to the plan builder. Compare independent reloads using the same inputs and frozen course scoring entry point. The planned experiment chooses precision from the fixed regression panel and evaluates the continuation on a separately frozen source panel. The outcomes below concern training-side observations.
 
+## Lower learning rate control
+
+`prepare_low_lr.py` applies the stored two-hunk patch to an exact copy of the matched trainer. It accepts a frozen FP32-master plan, preserves its queue and parent checkpoint bindings and writes the new plan and runtime into a fresh private directory. Historical plan and output directories retain their contents.
+
+```sh
+python "$NATIVE/prepare_low_lr.py" --base-plan "$MATCHED_PLAN" \
+  --name low_lr --output "$NEW_RUNTIME"
+python "$NEW_RUNTIME/recovery_train.py" --native "$NATIVE" --base "$COURSE_BASE" \
+  --parent "$PARENT" --parent-pool "$PARENT_POOL" --pool "$QUEUE" \
+  --plan "$NEW_RUNTIME/plan.json" --output "$NEW_TRAIN_OUTPUT"
+```
+
+The matched trainer SHA-256 is `02d48db65152c383ec35f2c69500b319bfe461a64c53bfd2ea8b58c2401581d5`. The reconstructed lower-rate trainer SHA-256 is `15410ae9dc53f2755cfe951f30405578553285642c24a5233195582a5c6bb749`. The control restores the same model, masters, first and second moments, step counters and RNG state, then uses a prospective AdamW learning rate of `2.5e-6`. The preflight signature records the incoming and outgoing rates. The optimizer smoke check exercises the signed trainer's actual state-restore block.
+
 ## Precision diagnostic and reward validation
 
 Three archived gradients reproduced every parameter of the original direct-optimization result. With those gradients fixed, the direct optimizer had changed 23,535,850 parameters from the common start after the third step. FP32 masters with a projection each step changed 50,762,388. The FP32 counterfactual used the original policy's gradients after the first step, so the two trajectories require a separate online comparison for mathematical transfer.
