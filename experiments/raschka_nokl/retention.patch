@@ -1,0 +1,26 @@
+--- a/recovery_train.py
++++ b/recovery_train.py
+@@ -68,7 +68,7 @@
+     import train as native
+     from reward_safe import outcome as old_reward
+     from reward_scoped import outcome
+-    from precision_master import FP32MasterAdamW
++    from anchor import AnchoredAdamW as FP32MasterAdamW
+-
++
+     if not torch.cuda.is_available() or '5090' not in torch.cuda.get_device_name():
+         raise RuntimeError('Course 5090 required')
+@@ -119,6 +119,13 @@
+         raise ValueError('Unregistered optimizer learning-rate transition')
+     for group in inner.param_groups:
+         group['lr']=spec['learning_rate']
++    ref=args.output.parent/'pair_master/checkpoints/attempt-000174'
++    if sha(ref/'resume.pt')!=spec['anchor_sha'] or sha(ref/'manifest.json')!=spec['anchor_manifest']:
++        raise ValueError('Original e14 reference identity mismatch')
++    if not master:raise ValueError('FP32 master policy required')
++    if sha(Path(__file__).with_name('anchor.py'))!=spec['code']['anchor.py']:
++        raise ValueError('Optimizer code identity mismatch')
++    opt.bind(ref,spec['anchor_sha'],spec['carry'],args.output)
+     torch.set_rng_state(state['rng'])
+     torch.cuda.set_rng_state(state['cuda_rng'])
+     assert torch.equal(torch.get_rng_state(),state['rng']) and torch.equal(torch.cuda.get_rng_state(),state['cuda_rng'])
