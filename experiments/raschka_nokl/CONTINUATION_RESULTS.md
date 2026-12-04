@@ -12,9 +12,12 @@ Fullb is the native checkpoint at attempt 136 with five cumulative optimizer upd
 | Static B, relation variants | 38 | 0 | 6 | 0 | 93,657 | 366 |
 | Static C, bridge problems | 24 | 1 | 10 | 1 | 47,740 | 218 |
 | Static D, short scalar targets | 16 | 0 | 5 | 0 | 27,639 | 155 |
+| Static E, inverse percentages and mass conversion | 7 | 0 | 0 | 0 | 10,820 | 75 |
 | Separate dynamic variant run from fullb | 38 | 0 | 6 | 0 | 94,802 | 388 |
 
-Through static attempt 262, all four new updates came from arithmetic. Static A–D produced 1,008 fresh completions, with 475 positive, 96 zero and 437 unknown rewards. Four of 126 groups updated the model, at a cost of 235,269 generated tokens and 1,076 GPU seconds. Static D ended at the same nine cumulative updates as C.
+Through static attempt 269, all four new updates came from arithmetic. Static A–E produced 1,064 fresh completions, with 481 positive, 96 zero and 487 unknown rewards. Four of 133 groups updated the model, at a cost of 246,089 generated tokens and 1,151 GPU seconds.
+
+The final seven sources tested the two relations that previously updated fullb. Six inverse-percentage problems produced four positive and 44 unknown rewards. One mass-conversion problem produced two positives and six unknowns. Three trajectories hit the generation limit. With zero adjudicated negative outcomes, these 56 samples offered no group containing both rewards. The final checkpoint retained the exact weights from static C.
 
 The dynamic run used 38 distinct training sources and generated 304 completions. It produced 19 positive, 59 zero and 226 unknown rewards. The zeroes included 38 wrong terminal answers, eight naturally stopped outputs missing the required answer box, and 13 capped outputs missing the box under the frozen contract. Of the 226 unknowns, 123 continued substantially after an answer declaration and 72 lacked an anchored declaration. Replay reproduced all 304 decisions. Weights and all 310 AdamW states matched fullb exactly after sampling. CUDA RNG advanced. Static B used the same training sources and had 63/304 decidable trajectories, compared with 78/304 in the dynamic run. The two runs began from different policies and changed the problem wording, which limits causal attribution.
 
@@ -26,8 +29,10 @@ The primary panel has 37 source-grounded constructed questions from 20 sources a
 |---|---:|---:|---:|---:|---:|---:|
 | Fullb and dynamic final, 5 | 20/37 | reference | 0/10 | 19/24 | reference | 2/3 |
 | Static A and B, 8 | 20/37 | 0 / 0 | 0/10 | 19/24 | 0 / 0 | 2/3 |
-| Static C and D, 9 | 19/37 | 0 / 1 | 0/10 | 21/24 | 2 / 0 | 2/3 |
+| Static C, D and E, 9 | 19/37 | 0 / 1 | 0/10 | 21/24 | 2 / 0 | 2/3 |
 
-All three policies stopped naturally on all questions in both panels. False refusals were zero on the 27 answerable primary questions and the 21 answerable G1–G4 questions. The two extra G1–G4 solves at step nine came from the same source. On the primary panel, step nine lost one rate-conversion answer that fullb solved. The nine-update model failed the frozen promotion criteria. Fullb remains the retained course candidate. No continuation model through static attempt 262 received a course-wide run or an official submission.
+All three policies stopped naturally on all questions in both panels. False refusals were zero on the 27 answerable primary questions and the 21 answerable G1–G4 questions. The two extra G1–G4 solves at step nine came from the same source. On the primary panel, step nine lost one rate-conversion answer that fullb solved. The nine-update model failed the frozen promotion criteria. Fullb remains the retained course candidate. No continuation model received a course-wide run or an official submission.
+
+The static and dynamic training arms generated **340,891 tokens**. Total charged GPU time was **1,687 seconds** across static training (1,151), dynamic training (388), the 37-question evaluation (72) and the 24-question evaluation (76).
 
 For private replication, run `python experiments/raschka_nokl/relation_feedback.py GROUPS --out SUMMARY` on each stage's committed group ledger. It checks consecutive optimizer transitions, reward counts and generated-token counts before reporting per-relation costs. The raw trajectories, source records, full models and platform receipts stay in authorized storage. [Training objective and upstream version](UPSTREAM_PROVENANCE.md) · [Evaluation configuration](EVALUATION.md)
