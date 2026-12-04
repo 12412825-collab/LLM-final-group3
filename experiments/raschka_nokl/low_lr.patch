@@ -1,0 +1,27 @@
+--- a/recovery_train.py
++++ b/recovery_train.py
+@@ -111,6 +111,14 @@
+         raise ValueError('Refuse loss of saved master state')
+     opt=FP32MasterAdamW(model.named_parameters(),allow_native_transition='precision' not in state['optimizer']) if master else torch.optim.AdamW(model.parameters(),lr=1e-5)
+     opt.load_state_dict(state['optimizer'])
++    # This variant changes only the prospective LR. Preserve native moments,
++    # step, master residuals, initial BF16 projection and the exact sampler RNG.
++    inner=opt.optimizer if master else opt
++    parent_lrs=[float(group['lr']) for group in inner.param_groups]
++    if spec['learning_rate']!=2.5e-6 or any(v not in (1e-5,2.5e-6) for v in parent_lrs):
++        raise ValueError('Unregistered optimizer learning-rate transition')
++    for group in inner.param_groups:
++        group['lr']=spec['learning_rate']
+     torch.set_rng_state(state['rng'])
+     torch.cuda.set_rng_state(state['cuda_rng'])
+     assert torch.equal(torch.get_rng_state(),state['rng']) and torch.equal(torch.cuda.get_rng_state(),state['cuda_rng'])
+@@ -118,7 +126,8 @@
+     torch.cuda.reset_peak_memory_stats()
+     signature=dict(parent_sig,native_trainer=sha(args.native/'train.py'),trainer=sha(Path(__file__)),
+                    pool=sha(args.pool),plan=sha(args.plan),precision=spec['precision'],group_size=2,
+-                   groups_per_prompt=4,question_batch=2,training_reward=sha(Path(__file__).with_name('reward_scoped.py')))
++                   groups_per_prompt=4,question_batch=2,lr=spec['learning_rate'],parent_lrs=parent_lrs,
++                   training_reward=sha(Path(__file__).with_name('reward_scoped.py')))
+     native.write_json(args.output/'preflight.json',dict(parent=str(ck),parent_sha=spec['parent_sha256'],
+                       device=torch.cuda.get_device_name(),signature=signature,initial_step=meta['effective_updates'],**info))
+     pending=[]
