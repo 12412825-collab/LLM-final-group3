@@ -40,3 +40,22 @@ The matched trainer SHA-256 is `02d48db65152c383ec35f2c69500b319bfe461a64c53bfd2
 Three archived gradients reproduced every parameter of the original direct-optimization result. With those gradients fixed, the direct optimizer had changed 23,535,850 parameters from the common start after the third step. FP32 masters with a projection each step changed 50,762,388. The FP32 counterfactual used the original policy's gradients after the first step, so the two trajectories require a separate online comparison for mathematical transfer.
 
 On 184 previously held-out real training-side outputs, the historical reward scored 38. The two-checker reward scored 76. The scope guard retained 74 after quarantining two earlier zero rewards. A separate set of 184 controlled output perturbations exposed 115 wrong rewards from changes of unit or objective. The scope guard quarantined all 115. These checks cover known perturbations. Most natural outputs lack an independently certified semantic label.
+
+## Online learning and transfer
+
+The first two arms started from the same five-update fullb checkpoint and independently generated eight on-policy completions for each of the same 38 sources. The two continuations both started from the resulting 14-update FP32-master checkpoint, each using the same 30 new sources once.
+
+| Online arm | New optimizer steps | Trajectories used / sampled | Pairs with a confirmed correct and wrong mathematical answer | Prior 37 correct |
+|---|---:|---:|---:|---:|
+| FP32 masters, first 38 | 9 | 48 / 304 | 21 | 20 |
+| Direct AdamW, first 38 | 5 | 22 / 304 | 10 | 20 |
+| FP32 masters, new 30 at 1e-5 | 4 | 18 / 240 | 7 | 13 |
+| FP32 masters, same new 30 at 2.5e-6 | 5 | 20 / 240 | 9 | 20 |
+
+Across the four arms, 108 of 1,088 trajectories contributed to the loss. Of 54 mixed pairs, 47 paired a verified correct mathematical answer with a verified wrong mathematical answer. The other seven supplied a zero reward for a format or length outcome. After deduplication across arms, 30 of 68 independent sources contributed a gradient and 26 supplied a correct–wrong mathematical pair. The six relations with measured gradients were share after a withdrawal, balance after a percentage allocation, distance from a rate with unit conversion, proportional travel time, minimum total satisfying a ratio, and the ratio of unused to used supply. The arm-level updates belong to separate model lineages.
+
+Relative to fullb on the prior 37, continuing at 1e-5 gained one correct answer and lost eight. It stopped naturally on 32/37. The lower-rate control recovered 20/37 correct, with 34 natural stops, below the preregistered minimum of 36. The separate 24-source extension remained unused.
+
+The single selected challenger was the independently reloaded FP32-master checkpoint after the first 38 sources (14 cumulative updates). On the fresh source-isolated panel it and fullb answered the same 7/13 correctly, with zero gains and zero losses. The challenger stopped naturally on 12/13 versus 11/13 for fullb, had one extraction failure versus two, and generated 10,685 tokens versus 20,265. These 13 answerable questions were source-constructed. The comparison found a generation-cost improvement on this panel and no mathematical accuracy gain. Fullb remains the official 46.10% champion. No new full course evaluation or platform submission was made.
+
+Online generation used 283,018 training tokens. Recorded GPU use was 71 seconds for the precision replay, 1,451 seconds for the four training arms and 526 seconds for development evaluation, totaling 2,048 seconds.
