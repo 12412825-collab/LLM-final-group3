@@ -109,3 +109,17 @@ Both full-parameter native SFT arms started independently from fullb, used fresh
 | Seen algebra regression | 32/36 | 26/36 | 22/36 | 23/36 | 0 / 9 |
 
 On 19 new-source/value problems the replacement reached 17 correct, compared with 16 for fullb. On the 12 problems whose operation structures were withheld from the new computations it reached six, compared with eleven for fullb. The matched replay gained/lost comparison on all 31 arithmetic sources was five/three in favor of the replacement. Fullb retained its official 46.10%. There was no course-wide challenger evaluation or official submission.
+
+## Three source-separated fullb continuations
+
+Each round initialized independently from fullb with native TRL full-parameter SFT, a fresh FP32 AdamW optimizer, BF16 computation and completion-only supervision. A 48-source selection panel ranked three checkpoints. Each round froze one checkpoint before opening its own 30-source confirmation panel. All three selected step 16 of 23.
+
+| Round | Training sources | Supervised tokens | Confirmation, fullb to candidate | Gains / losses | Seen algebra, fullb to candidate |
+|---|---:|---:|---|---|---|
+| 1 | 177 | 11,189 | 23/30 to 18/30 | 2 / 7 | 32/36 to 26/36 |
+| 2 | 177 | 11,017 | 24/30 to 22/30 | 3 / 5 | 32/36 to 24/36 |
+| 3 | 179 | 17,959 | 24/30 to 22/30 | 3 / 5 | 33/36 to 25/36 |
+
+Across the three runs, 467 distinct training sources contributed 36,197 unique supervision tokens and 40,165 token exposures. The third round added explicit intermediate quantities and substitution checks. Its candidate gained one original percentage question, retained all three previously correct answers on four held-structure questions, and lost a net three on 23 new-source/value questions. Its confirmation score fell by a net two. The three confirmation panels contain different sources. Most questions were source-constructed. Transfer to complex natural word problems remains unmeasured.
+
+The designated Base produced 48 solution attempts and 16 source-conditioned QA attempts. None passed the frozen verification of the reasoning and target. Each preselected candidate stopped naturally on all 30 confirmation questions. Fullb retains the official 46.10% score. This cycle ended before course-wide evaluation or official submission.
