@@ -51,3 +51,19 @@ We froze five source-disjoint problems before training on compact worked solutio
 | Natural-problem continuation | 0 | 26 |
 
 The candidate stopped naturally and produced extractable final answers on all five natural problems. It gained one distributive linear equation and lost one polynomial coefficient relative to its parent, retaining 25 of 26 previously correct algebra answers. Relative to fullb it gained zero and lost three on the natural panel, and gained two and lost seven on algebra. Training-prompt accuracy stayed at 3/12 with one gain and one loss. These five held-out problems support item-level conclusions. Fullb retains its 46.10% official score.
+
+## Recovering worked application problems from previously rejected passages
+
+The replay covers 7,194 previously indexed passages from 4,097 sources. In 2,549 passages the old window lacked an explicit equals sign. In 2,413 it contained one but the old arithmetic reader could not replay a complete equation. A further 1,299 hit the question or target filter. These counts describe the extractor. They do not estimate how many original documents contain valid solutions.
+
+Reopening the original problem and solution boundaries, parsing fractions and symbolic bindings, and tying the terminal calculation to the question recovered 49 new sources. Thirteen sources spanning six relation families were frozen before any generative screening. The other 36 supplied the only training examples. Of those 36, seven required additional question-only corroboration by the permitted original Base after deterministic source checks. None of the previous 12 training and five evaluation sources participated. Compact targets averaged 47.6 supervised tokens; 24 had a single equation line, which could contain multiple operations.
+
+The algebra-expanded parent initialized full-parameter TRL SFTTrainer with FP32 AdamW parameters, BF16 compute, a peak learning rate of 8e-6, an effective batch of four and five passes. The run consumed 8,565 supervised token exposures across 45 optimizer steps. A monitored projection moved on 44 steps; the first used zero learning rate during warmup. Mean reported step loss by epoch was 1.3012, 0.6701, 0.3459, 0.1859 and 0.1256. The final checkpoint was fixed before evaluation and reloaded independently.
+
+| Private local panel | Algebra parent | Fullb | Final continuation | Gained / lost vs parent | Gained / lost vs fullb |
+|---|---:|---:|---:|---:|---:|
+| Frozen natural problems, 13 sources | 2/13 | 5/13 | 3/13 | 1 / 0 | 1 / 3 |
+| Algebra regression | 26/36 | 31/36 | 14/36 | 1 / 13 | 1 / 18 |
+| Seen training prompts | 10/36 | — | 22/36 | 13 / 1 | — |
+
+The continuation gained one measurement problem on the new sources relative to both controls. Against fullb it lost one measurement, one finance/percentage and one quantity problem. All 13 new-source generations stopped naturally with an extractable answer, compared with 33/36 natural stops on its seen training prompts. The candidate retains only 13 of its parent's 26 previously correct algebra answers. This run shows acquisition on the new training sources and limited transfer, alongside a large algebra regression. Fullb retains the official 46.10% score. No official submission or course-wide evaluation was made for this candidate.
