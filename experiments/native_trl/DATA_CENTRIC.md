@@ -38,3 +38,16 @@ python experiments/native_trl/train.py sft full --sft-end-token 151643 --sft-lea
 # Select the private algebra release via STA324_RUNSPACE before continuing.
 python experiments/native_trl/train.py sft expanded --initial-sft-model "$FIRST_STAGE_MODEL" --sft-end-token 151643 --sft-learning-rate 2e-6 --sft-warmup-steps 10 --sft-save-steps 167
 ```
+
+
+## Continuation on worked natural word problems
+
+We froze five source-disjoint problems before training on compact worked solutions from 12 other certified sources. The algebra expansion initialized a new full-parameter SFT run with nine AdamW updates over three passes of 487 supervised tokens each. Each update had a nonzero gradient and measurable projection movement. The final weights were independently reloaded.
+
+| Model | Held-out natural problems, correct / 5 | Algebra retention, correct / 36 |
+|---|---:|---:|
+| fullb | 3 | 31 |
+| Algebra parent | 0 | 26 |
+| Natural-problem continuation | 0 | 26 |
+
+The candidate stopped naturally and produced extractable final answers on all five natural problems. It gained one distributive linear equation and lost one polynomial coefficient relative to its parent, retaining 25 of 26 previously correct algebra answers. Relative to fullb it gained zero and lost three on the natural panel, and gained two and lost seven on algebra. Training-prompt accuracy stayed at 3/12 with one gain and one loss. These five held-out problems support item-level conclusions. Fullb retains its 46.10% official score.
