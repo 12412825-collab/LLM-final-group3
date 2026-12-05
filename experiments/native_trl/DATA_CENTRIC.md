@@ -94,3 +94,18 @@ Two one-pass, full-parameter TRL runs used the same algebra initialization, seed
 | Seen algebra regression | 36 | 32/36 | 26/36 | 26/36 | 28/36 | 3 / 1 |
 
 The treatment stopped naturally and produced an extractable terminal answer on all 70 constructed variants. It answered two of 60 answerable variants correctly and refused none of the ten underdetermined variants. Supplying the relation on the ten canonical prompts raised its score from zero to two. The pure calculation score was three. The 70 variants cover two relation families. The source extraction pass yielded no new independently verified natural problems. Fullb retained its official 46.10% score. The treatment was archived without course-wide evaluation or platform submission.
+
+## Source recovery and fullb-initialized mixed SFT
+
+The 1,821 prior extraction occurrences came from 617 independent sources. Extending source boundaries enabled arithmetic replay for eight sources. The original spans already supported replay for 23 sources missed by prior acceptance. These categories can overlap. Two new natural-source problems were frozen for independent evaluation, and two were admitted to training. Ten additional training sources failed the existing three-draw corroboration rule.
+
+Both full-parameter native SFT arms started independently from fullb, used fresh AdamW, and consumed 209 different sources and 11,489 supervised tokens in one epoch. In the treatment arm, two natural-source problems and 64 source-bound rational computations replaced exactly 3,228 tokens of the original mixture at 66 matched slots. Both arms completed 27 optimizer steps and were independently reloaded.
+
+| Fixed panel | Fullb | Previous algebra-initialized mixture | Fullb + old replay | Fullb + replacement | Replacement gained / lost vs fullb |
+|---|---:|---:|---:|---:|---:|
+| Independent natural sources | 2/2 | 2/2 | 2/2 | 2/2 | 0 / 0 |
+| Independent rational computation | 27/31 | 15/31 | 21/31 | 23/31 | 2 / 6 |
+| Seen natural regression | 5/13 | 3/13 | 5/13 | 6/13 | 1 / 0 |
+| Seen algebra regression | 32/36 | 26/36 | 22/36 | 23/36 | 0 / 9 |
+
+On 19 new-source/value problems the replacement reached 17 correct, compared with 16 for fullb. On the 12 problems whose operation structures were withheld from the new computations it reached six, compared with eleven for fullb. The matched replay gained/lost comparison on all 31 arithmetic sources was five/three in favor of the replacement. Fullb retained its official 46.10%. There was no course-wide challenger evaluation or official submission.
