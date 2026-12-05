@@ -67,3 +67,17 @@ The algebra-expanded parent initialized full-parameter TRL SFTTrainer with FP32 
 | Seen training prompts | 10/36 | — | 22/36 | 13 / 1 | — |
 
 The continuation gained one measurement problem on the new sources relative to both controls. Against fullb it lost one measurement, one finance/percentage and one quantity problem. All 13 new-source generations stopped naturally with an extractable answer, compared with 33/36 natural stops on its seen training prompts. The candidate retains only 13 of its parent's 26 previously correct algebra answers. This run shows acquisition on the new training sources and limited transfer, alongside a large algebra regression. Fullb retains the official 46.10% score. No official submission or course-wide evaluation was made for this candidate.
+
+## Single-pass mixed continuation from the algebra weights
+
+The native full-parameter SFT run consumed 209 distinct sources in one pass. Algebra, exact arithmetic and other certified quantity relationships contributed 9,627 supervised tokens. The 36 previously recovered natural applications contributed 1,713 tokens and three newly recovered problems contributed 149, for a total of 11,489. This placed natural applications at 16.2% of the actual supervision. After deterministic source checks, the original Base corroborated one of 40 additional candidate solutions on question-only inputs. Two further new problems had independent source-bound deterministic solutions.
+
+The algebra parent initialized fresh FP32 AdamW with BF16 compute and the established completion mask and EOS. Twenty-seven optimizer steps at a peak learning rate of 2e-6 produced a final BF16 model that was independently reloaded. Nine new sources were frozen before training. The two previously scored panels were retained for development only.
+
+| Local panel | Algebra parent | Mixed final | Fullb | Gained / lost vs parent | Gained / lost vs fullb |
+|---|---:|---:|---:|---:|---:|
+| Fresh original applications | 2/9 | 2/9 | 6/9 | 0 / 0 | 0 / 4 |
+| Historical natural regression | 2/13 | 3/13 | 5/13 | 1 / 0 | 0 / 2 |
+| Historical algebra regression | 26/36 | 26/36 | 31/36 | 2 / 2 | 3 / 8 |
+
+Both newly correct algebra items were linear equations. Both lost items involved polynomial coefficients. The candidate stopped naturally on all nine fresh problems. Historical natural completion NLL went from 1.5103 at initialization to 1.2526 at the midpoint and 1.1323 at the end. The corresponding algebra values were 0.0400, 0.0422 and 0.0505. Free generation on the fresh sources produced exactly the same correct set as the parent. Fullb retains the official 46.10% score; the mixed checkpoint was archived without a course-wide evaluation or submission.
