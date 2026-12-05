@@ -52,3 +52,5 @@ The first-stage GRPO result qualified for the preregistered eight-sample experim
 On confirmation the eight-sample policy gained 1 answer and lost 5 relative to fullb. Both correct answers of this policy occurred in one relation family. The data support retaining the official fullb champion (46.10%). We did not run the course validation set or change the official selection.
 
 The measured SFT recipe hit the length cap on all 37 initial questions. RFT was not trained in this cycle. More diverse, source-isolated worked solutions are the next discriminating comparison.
+
+[Full-parameter data-centric SFT and RFT results](DATA_CENTRIC.md)
