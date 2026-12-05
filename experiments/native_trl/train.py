@@ -83,17 +83,22 @@ def main(args):
     tok=AutoTokenizer.from_pretrained(BASE,local_files_only=True)
     tok.chat_template=(BASE/'chat_template.jinja').read_text('utf-8-sig')
     tok.padding_side='left' if mode=='grpo' else 'right'
-    model=AutoModelForCausalLM.from_pretrained(BASE,local_files_only=True,dtype=torch.float32,attn_implementation='sdpa')
+    initial = args.initial_sft_model or BASE
+    if mode != 'sft' and args.initial_sft_model is not None:
+        raise ValueError('A continuation checkpoint is supported for SFT only')
+    if sha(initial/'chat_template.jinja') != sha(BASE/'chat_template.jinja'):
+        raise ValueError('Continuation template differs from the course Base')
+    model=AutoModelForCausalLM.from_pretrained(initial,local_files_only=True,dtype=torch.float32,attn_implementation='sdpa')
     model.generation_config.eos_token_id=sorted(STOP)
     assert all(p.requires_grad and p.dtype==torch.float32 for p in model.parameters())
     cls=GRPOTrainer if mode=='grpo' else SFTTrainer
     upstream='480dde905c9137898819b27b6c2c6f9be9f34046'
     expected='3534b1ee3829cc753c6b0c9d8a1f1a6715120f0672e3ba242dd31afbaf499e75' if mode=='grpo' else '8736bd75cf49cccdbf6ad979ffa65f007fdb71b560f7a5c1fcf7fbe2c35f75bd'
     assert md.version('trl')=='1.18.0' and sha(Path(inspect.getsourcefile(cls)))==expected
-    common=dict(output_dir=str(out/'checkpoints'),bf16=True,fp16=False,learning_rate=1e-6 if mode=='grpo' else 5e-6,
-        optim='adamw_torch_fused',weight_decay=0.,lr_scheduler_type='linear',warmup_steps=3 if mode=='grpo' else 1,
+    common=dict(output_dir=str(out/'checkpoints'),bf16=True,fp16=False,learning_rate=1e-6 if mode=='grpo' else args.sft_learning_rate,
+        optim='adamw_torch_fused',weight_decay=0.,lr_scheduler_type='linear',warmup_steps=3 if mode=='grpo' else args.sft_warmup_steps,
         num_train_epochs=1,max_grad_norm=1.,seed=32405,data_seed=32405,logging_steps=1,save_strategy='steps',
-        save_steps=25 if mode=='grpo' else 12,save_total_limit=3,report_to='none',gradient_checkpointing=True,
+        save_steps=25 if mode=='grpo' else args.sft_save_steps,save_total_limit=3,report_to='none',gradient_checkpointing=True,
         gradient_checkpointing_kwargs={'use_reentrant':False},disable_tqdm=True,dataloader_num_workers=0)
     observer=Monitor(out,model)
     if mode=='grpo':
@@ -125,20 +130,23 @@ def main(args):
             prompt=rendered(tok,r['question']);reason=r['rationale'].strip()
             completion=reason if r'\boxed{' in reason else reason+'\n'+r'\boxed{'+str(r['gold'])+'}'
             promptids=tok.encode(prompt,add_special_tokens=False)
-            compids=tok.encode(completion,add_special_tokens=False)+[151645]
+            compids=tok.encode(completion,add_special_tokens=False)+[args.sft_end_token]
             assert len(promptids)+len(compids)<=2048
             examples.append(dict(input_ids=promptids+compids,labels=[-100]*len(promptids)+compids,completion_mask=[0]*len(promptids)+[1]*len(compids)))
             nt+=len(compids)
-        write(out/'label-receipt.json',dict(rows=len(rs),supervised_tokens=nt,prompt_masked=True,termination=151645))
+        write(out/'label-receipt.json',dict(rows=len(rs),supervised_tokens=nt,prompt_masked=True,termination=args.sft_end_token))
         ds=Dataset.from_list(examples)
         config=SFTConfig(**common,per_device_train_batch_size=2,gradient_accumulation_steps=4,packing=False,
             max_length=2048,completion_only_loss=True,dataset_kwargs={'skip_prepare_dataset':True},remove_unused_columns=False)
         trainer=SFTTrainer(model=model,args=config,train_dataset=ds,processing_class=tok,callbacks=[observer])
         mini=trainer.data_collator([examples[0],examples[-1]])
+        for mask, labels in zip(mini['attention_mask'], mini['labels'], strict=True):
+            if labels[mask.bool()][-1].item() != args.sft_end_token:
+                raise ValueError('The final unpadded response token lost its target label')
         assert int((mini['labels']!=-100).sum())==sum(sum(examples[i]['completion_mask']) for i in (0,-1))
     write(out/'config.json',config.to_dict())
     write(out/'runtime.json',dict(command=sys.argv,upstream=upstream,framework_class=cls.__module__+'.'+cls.__name__,source_sha=expected,
-        code_sha=sha(Path(__file__)),manifest_sha=sha(HERE/'release.json'),model_sha=sha(BASE/'model.safetensors'),template_sha=sha(BASE/'chat_template.jinja'),
+        code_sha=sha(Path(__file__)),manifest_sha=sha(HERE/'release.json'),model_sha=sha(initial/'model.safetensors'),template_sha=sha(BASE/'chat_template.jinja'),
         versions={n:md.version(n) for n in ('trl','transformers','torch','math-verify','accelerate','vllm')},
         optimizer='fresh torch AdamW',param_elements=sum(p.numel() for p in model.parameters()),device=torch.cuda.get_device_name()))
     start=time.monotonic();trainer.train()
@@ -154,4 +162,9 @@ def main(args):
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('mode',choices=['grpo','sft']);p.add_argument('run');p.add_argument('--hf-generation',action='store_true')
     p.add_argument('--group-size', type=int, choices=[4, 8], default=4)
+    p.add_argument('--sft-end-token',type=int,choices=[151643,151645],default=151645)
+    p.add_argument('--initial-sft-model',type=Path)
+    p.add_argument('--sft-learning-rate',type=float,default=5e-6)
+    p.add_argument('--sft-warmup-steps',type=int,default=1)
+    p.add_argument('--sft-save-steps',type=int,default=12)
     main(p.parse_args())
