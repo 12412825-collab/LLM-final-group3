@@ -81,3 +81,16 @@ The algebra parent initialized fresh FP32 AdamW with BF16 compute and the establ
 | Historical algebra regression | 26/36 | 26/36 | 31/36 | 2 / 2 | 3 / 8 |
 
 Both newly correct algebra items were linear equations. Both lost items involved polynomial coefficients. The candidate stopped naturally on all nine fresh problems. Historical natural completion NLL went from 1.5103 at initialization to 1.2526 at the midpoint and 1.1323 at the end. The corresponding algebra values were 0.0400, 0.0422 and 0.0505. Free generation on the fresh sources produced exactly the same correct set as the parent. Fullb retains the official 46.10% score; the mixed checkpoint was archived without a course-wide evaluation or submission.
+
+## Matched mixed-SFT replacement on independent sources
+
+Two one-pass, full-parameter TRL runs used the same algebra initialization, seed and optimizer configuration. Each consumed 209 unique sources and 11,489 completion tokens over 27 optimizer steps. The treatment replaced 30 slots and exactly 1,857 supervised tokens with source-bound, independently recomputed multistep applications spanning five relations. Both arms retained the same 39 natural-source training problems.
+
+| Frozen panel | Sources | Fullb | Algebra initialization | Original mixture | Replacement | Gained / lost vs original mixture |
+|---|---:|---:|---:|---:|---:|---:|
+| Constructed applications, seven variants per source | 10 | 37/70 | 3/70 | 2/70 | 2/70 | 2 / 2 |
+| Seen natural regression | 13 | 5/13 | 2/13 | 3/13 | 3/13 | 0 / 0 |
+| Previous natural confirmation, now seen | 9 | 6/9 | 2/9 | 2/9 | 2/9 | 0 / 0 |
+| Seen algebra regression | 36 | 32/36 | 26/36 | 26/36 | 28/36 | 3 / 1 |
+
+The treatment stopped naturally and produced an extractable terminal answer on all 70 constructed variants. It answered two of 60 answerable variants correctly and refused none of the ten underdetermined variants. Supplying the relation on the ten canonical prompts raised its score from zero to two. The pure calculation score was three. The 70 variants cover two relation families. The source extraction pass yielded no new independently verified natural problems. Fullb retained its official 46.10% score. The treatment was archived without course-wide evaluation or platform submission.
