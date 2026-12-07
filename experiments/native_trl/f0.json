@@ -1,0 +1,13 @@
+{
+  "seed": 32405,
+  "peak_lr": 0.000001,
+  "warmup_steps": 15,
+  "microbatch": 2,
+  "accumulation": 8,
+  "max_length": 2048,
+  "milestones": [
+    24,
+    95,
+    190
+  ]
+}
