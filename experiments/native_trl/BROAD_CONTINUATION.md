@@ -2,6 +2,8 @@
 
 `train_broad.py` uses the same course prompt construction, native TRL SFTTrainer and update monitor as `train.py`. It uses a fresh FP32 fused AdamW optimizer with BF16 mixed precision and completion-only loss. `f0.json` gives the one-pass schedule. Each saved checkpoint includes optimizer, scheduler, RNG and Trainer state. The next segment restores that state under the original total-step schedule. The exposure trace records the actual data order across those segment boundaries.
 
+Use the existing campus native TRL environment, including its pinned Math-Verify package. If that package lives in the existing private native runner package directory, export that directory on PYTHONPATH before running these commands. Keep the snapshot on LF line endings when moving the shell entry from Windows.
+
 The training release, incumbent HF export, course Base tokenizer, frozen panel evaluator, frozen course evaluator and team scheduler are supplied by the private campus run directory. The release manifest and the files it identifies must be immutable. `inputs.sh` sets `RUN_ID`, `STA324_BASE`, `FULLB`, `FULLB_SHA`, `PANEL_EVALUATOR`, `COURSE_EVALUATOR`, `MANAGER`, `GPU_BUDGET` and `DEADLINE_EPOCH`. The same run directory contains `f0.json`, the existing `scheduled.sh`, `data/release.json`, `data/supervised.jsonl`, `data/evaluation.jsonl` and the verified `observations/fullb-0`.
 
 ```bash
