@@ -104,8 +104,8 @@ def main(args):
         raise ValueError("The course scorer differs from the evaluation receipts")
     if parent["template_sha256"] != sha(args.tokenizer / "chat_template.jinja"):
         raise ValueError("The course template differs from the evaluation receipts")
-    if not 0 < int(parent["stage"]) < int(candidate["stage"]) <= args.freeze_outer:
-        raise ValueError("The parent and candidate must precede or end at the frozen analysis horizon")
+    if not 0 < int(parent["stage"]) <= int(candidate["stage"]) <= args.freeze_outer:
+        raise ValueError("The comparison baseline cannot follow the candidate or the frozen horizon")
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
     scorer = run_path(str(args.scorer))
