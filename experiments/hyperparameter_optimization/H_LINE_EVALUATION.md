@@ -37,10 +37,13 @@ Low 与 Control 的同剂量配对使用两臂全局第 32 步缓存，把 Contr
 
 - `Pass@K = 1 - C(16-C,K) / C(16,K)`，课程和严格命中分别计算。
 - `P(语义正负组) = 1 - [C(16-P,K) + C(16-B,K) - C(16-P-B,K)] / C(16,K)`。
+- 严格正例数为 `R` 时，至少两次严格命中的概率为 `1 - [C(16-R,K) + R × C(16-R,K-1)] / C(16,K)`。
 - 预计每题生成 token 等于 16 条实际 token 的总数乘上 `K/16`。每万 token 的预计语义正负组数使用分层的总预计组数除以总预计 token。
 - 相同 token 序列出现 `m` 次时，在一个 K 子集中出现该序列的概率为 `1 - C(16-m,K) / C(16,K)`。预计重复条数等于 `K` 减去全部序列出现概率之和。
 
 关系覆盖保留每个关系族的题数、来源数、语义正负组数与 Pass@K。严格可靠正例与课程正确采用全部抽样作为分母，并单列未知与格式诊断。四个温度的整组最多生成 3,145,728 token，实际开销取真实生成计数。按能够完整封存并做等分母比较的批次检查 H1 之后的预算。缺失任一温度或题目的轨迹时记录具体范围。H2 仅据采样表现筛出至多两个在线候选，晋级仍以同协议的 source-disjoint greedy、覆盖保持和真实训练动态为依据。原诊断轨迹仅用于离线统计。
+
+正式对比使用四温度均完整的 K16 缓存，先固定 K10 比较温度，再固定获选温度比较 K。优先核对 SFT 未见来源的欠定强信号，包括至少两次严格命中、可靠正例率和每万 token 的语义正负组数，同时检查可解误拒和整体覆盖。分开保留 SFT 已见题面及同来源新题面的结果。
 
 1. 在私有目录用 `h2_sample.py freeze --release RELEASE --release-sha RELEASE_SHA --checkpoint-sha BF16_SHA --output PANEL` 冻结 48 题。`--difficulty` 可绑定核实到逐题的 K10 命中箱。它接收训练题 ID 到 `0`、`1-3`、`4-7`、`8-9`、`10` 的映射。缺少可核验的难度记录时，冻结回执会保留 `unmeasured` 计数。
 2. 把 A 线训练 reward 的依赖路径导入 `PYTHONPATH`，沿用 GPU 锁和成本包装器，使用 `python3 -Bu "$COST_WRAPPER" "$JOB" bash h1_development.sh locked "$VENV_PYTHON" -Bu h2_sample.py sample --panel "$PANEL" --model "$BF16_EXPORT" --tokenizer "$BASE" --scorer "$SCORER" --output "$RAW" --token-budget "$REMAINING"`。包装器会改变工作目录，将命令中的脚本与文件改用绝对路径。采样按小批先做完同一题组的四个温度，达到剩余预算时保留已有的匹配题组。

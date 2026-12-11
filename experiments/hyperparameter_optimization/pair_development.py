@@ -70,6 +70,23 @@ def pass_metrics(probes, passk):
     } for role, group in sorted(groups.items())}
 
 
+def greedy_refusals(before, after):
+    counts = defaultdict(lambda: dict(answerable=0, parent=0, candidate=0, gained=0, lost=0))
+    for ident, parent in before.items():
+        role = parent["role"]
+        if role == "under":
+            continue
+        old, new = parent["explicit_none"], after[ident]["explicit_none"]
+        for label in ("all", role):
+            stat = counts[label]
+            stat["answerable"] += 1
+            stat["parent"] += old
+            stat["candidate"] += new
+            stat["gained"] += new and not old
+            stat["lost"] += old and not new
+    return dict(counts)
+
+
 def report_pair(before, after, paired, passk):
     groups = defaultdict(dict)
     for ident, row in before.items():
@@ -79,6 +96,7 @@ def report_pair(before, after, paired, passk):
         stratum: dict(
             independent_sources=len({row["identity"][0] for row in base.values()}),
             counts=paired(base, {ident: after[ident] for ident in base}),
+            greedy_false_refusals=greedy_refusals(base, after),
             sampled_pass_at_k=dict(parent=pass_metrics(base, passk),
                                    candidate=pass_metrics({ident: after[ident] for ident in base}, passk)),
         )

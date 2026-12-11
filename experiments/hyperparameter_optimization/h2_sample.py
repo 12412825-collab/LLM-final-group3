@@ -70,7 +70,8 @@ def select_panel(approved, difficulty):
                                  role=ROLES[role], family=row["family"], difficulty=difficulty.get(row["id"], "unmeasured"),
                                  problem=row["problem"], ground_truth=row["ground_truth"],
                                  proof_sha256=row["proof_sha256"], answer_encoding=row.get("answer_encoding", "scalar"),
-                                 prompt_tokens=row["prompt_tokens"]))
+                                 prompt_tokens=row["prompt_tokens"], seen_sft=row["seen_sft"],
+                                 seen_sft_source=row["seen_sft_source"]))
             count += 1
             if count == quota:
                 break
@@ -95,6 +96,9 @@ def freeze(args):
     if (len(approved) != manifest["questions"] or len(ids) != len(approved)
             or any(row["split"] != "train" or row["approved"] is not True or row["role"] not in QUOTAS for row in approved)):
         raise ValueError("The frozen roster contains malformed or ineligible questions")
+    if any(type(row["seen_sft"]) is not bool or type(row["seen_sft_source"]) is not bool
+           or (row["seen_sft"] and not row["seen_sft_source"]) for row in approved):
+        raise ValueError("The freeze requires verified SFT exposure labels")
     difficulty = read_json(args.difficulty) if args.difficulty else {}
     allowed_bins = {"0", "1-3", "4-7", "8-9", "10"}
     if any(ident not in ids or label not in allowed_bins for ident, label in difficulty.items()):
@@ -111,6 +115,7 @@ def freeze(args):
         panel_sha256=digest(panel_path), release_sha256=args.release_sha, approved_sha256=approved_sha,
         checkpoint_sha256=args.checkpoint_sha, difficulty_sha256=digest(args.difficulty) if args.difficulty else None,
         questions=dict(Counter(row["role"] for row in panel)), difficulty=dict(Counter(row["difficulty"] for row in panel)),
+        unseen_sft_source_counts=dict(Counter(row["role"] for row in panel if not row["seen_sft_source"])),
         prompt_limit=manifest["prompt_limit"], temperatures=TEMPERATURES, draws=DRAWS, top_p=1.0, top_k=-1, seed=SEED,
     ))
 
@@ -178,7 +183,8 @@ def sample(args):
                 for row, group in zip(panel[start:end], groups, strict=True):
                     if sorted(draw.index for draw in group.outputs) != list(range(DRAWS)):
                         raise ValueError("The temperature panel has incomplete or duplicated draws")
-                    identity = {key: row[key] for key in ("question_id", "source_id", "role", "family")}
+                    identity = {key: row[key] for key in ("question_id", "source_id", "role", "family",
+                                                          "seen_sft", "seen_sft_source")}
                     for draw in group.outputs:
                         tokens = list(draw.token_ids)
                         finish, decoded = response_terminal(tokens, draw.finish_reason, MAX_RESPONSE)

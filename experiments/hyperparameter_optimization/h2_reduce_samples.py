@@ -38,7 +38,14 @@ def identity(row):
         raise ValueError("Every question must have a question ID, source ID, family and role")
     if fields[3] not in ("numeric", "witnessed_none"):
         raise ValueError("The question role must be numeric or witnessed_none")
-    return fields
+    if "seen_sft" not in row and "seen_sft_source" not in row:
+        return (*fields, "sft_provenance_unmeasured")
+    seen_prompt, seen_source = row.get("seen_sft"), row.get("seen_sft_source")
+    if type(seen_prompt) is not bool or type(seen_source) is not bool or (seen_prompt and not seen_source):
+        raise ValueError("Inconsistent SFT exposure metadata")
+    if seen_prompt:
+        return (*fields, "sft_seen_prompt")
+    return (*fields, "sft_seen_source_new_prompt" if seen_source else "sft_unseen_source")
 
 
 def load_samples(samples_path, panel_path):
@@ -122,6 +129,12 @@ def group_statistics(rows, k, role):
         estimates[f"{criterion}_mixed"] = min(1.0, max(0.0, mixed)) if signs[1] and signs[-1] else 0.0
         estimates[f"{criterion}_pass"] = 1 - p_no_pos
     estimates["course_pass"] = 1 - without_category(n, course_hits, k)
+    strict_hits = strict[1]
+    estimates["strict_repeat"] = (
+        max(0.0, 1 - without_category(n, strict_hits, k)
+            - strict_hits * math.comb(n - strict_hits, k - 1) / math.comb(n, k))
+        if strict_hits >= 2 else 0.0
+    )
     return estimates
 
 
@@ -130,9 +143,10 @@ def summarize(questions, panel, groups, temperature, k):
     sources = set()
     mixed_sources = set()
     mixed_families = set()
+    repeat_sources = set()
     numeric_questions = 0
     for question in questions:
-        source, family, role = panel[question]
+        source, family, role, _ = panel[question]
         sources.add(source)
         numeric_questions += role == "numeric"
         estimate = group_statistics(groups[temperature, question].values(), k, role)
@@ -140,6 +154,8 @@ def summarize(questions, panel, groups, temperature, k):
         if estimate["online_mixed"] > 0:
             mixed_sources.add(source)
             mixed_families.add(family)
+        if estimate["strict_repeat"] > 0:
+            repeat_sources.add(source)
 
     def rate(total, denominator):
         return total / denominator if denominator else None
@@ -163,6 +179,9 @@ def summarize(questions, panel, groups, temperature, k):
         "estimated_course_pass_at_k": rate(counts["course_pass"], n),
         "estimated_online_pass_at_k": rate(counts["online_pass"], n),
         "estimated_strict_pass_at_k": rate(counts["strict_pass"], n),
+        "sources_with_possible_strict_repeat": len(repeat_sources),
+        "estimated_strict_repeat_prompts": counts["strict_repeat"],
+        "estimated_strict_repeat_fraction": rate(counts["strict_repeat"], n),
         "estimated_reliable_positive_rate": rate(counts["reliable_positives"], sampled_slots),
         "estimated_strict_reliable_positive_rate": rate(counts["strict_reliable_positives"], sampled_slots),
         "estimated_unknown_rate": rate(counts["unknown"], sampled_slots),
@@ -182,9 +201,11 @@ def build_report(panel, groups, parent):
     matched = {k: set.intersection(*(available[temp][k] for temp in TEMPERATURES)) for k in GROUP_SIZES}
     role_groups = defaultdict(set)
     family_groups = defaultdict(set)
-    for question, (_, family, role) in panel.items():
+    exposure_groups = defaultdict(set)
+    for question, (_, family, role, exposure) in panel.items():
         role_groups[role].add(question)
         family_groups[family].add(question)
+        exposure_groups[f"{role}/{exposure}"].add(question)
 
     results = {}
     for temp in TEMPERATURES:
@@ -207,6 +228,10 @@ def build_report(panel, groups, parent):
                     label: summarize(sorted(questions & matched_questions), panel, groups, temp, k)
                     for label, questions in sorted(family_groups.items())
                 },
+                "matched_by_role_and_sft_exposure": {
+                    label: summarize(sorted(questions & matched[16]), panel, groups, temp, k)
+                    for label, questions in sorted(exposure_groups.items())
+                },
             }
             if eligible != matched_questions:
                 reduced[str(k)]["available_at_this_temperature"] = summarize(
@@ -227,6 +252,7 @@ def build_report(panel, groups, parent):
         "checkpoint_sha256": parent,
         "panel_prompts": len(panel),
         "panel_role_counts": {role: len(questions) for role, questions in sorted(role_groups.items())},
+        "panel_role_and_sft_exposure_counts": {label: len(questions) for label, questions in sorted(exposure_groups.items())},
         "panel_has_complete_16_draws_for_all_temperatures": len(matched[16]) == len(panel),
         "total_observed_generated_tokens": sum(report["actual_generated_tokens"] for report in results.values()),
         "temperatures": results,
