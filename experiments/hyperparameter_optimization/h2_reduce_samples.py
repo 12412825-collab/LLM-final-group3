@@ -1,0 +1,254 @@
+"""Reduce fixed-parent Mao V4 diagnostic completions without model inference.
+
+Samples are JSONL with temperature, zero-based draw_index (0–15), question_id,
+source_id, family, role (numeric | witnessed_none), token_ids (generated IDs only),
+and checkpoint_sha256 (a fixed parent fingerprint). Flatten campaign_reward.assess
+fields into each row. A panel JSONL can also declare those four identity fields
+for questions with no logged draws. Source and question identities stay private.
+"""
+
+import argparse
+from collections import Counter, defaultdict
+import json
+import math
+from pathlib import Path
+import re
+
+
+TEMPERATURES = (0.5, 0.7, 0.9, 1.1)
+GROUP_SIZES = (4, 8, 10, 16)
+IDENTITY_FIELDS = ("question_id", "source_id", "family", "role")
+BOOL_FIELDS = ("v4_known", "v4_output_truncated", "v4_course_correct", "v4_course_none", "v4_course_extracted")
+SIGN_FIELDS = ("v4_semantic_sign", "v4_strict_semantic_sign")
+
+
+def records(path):
+    with path.open(encoding="utf-8-sig") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            if line.strip():
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON at {path.name}:{line_number}") from exc
+
+
+def identity(row):
+    fields = tuple(row.get(key) for key in IDENTITY_FIELDS)
+    if any(not isinstance(field, str) or not field.strip() for field in fields):
+        raise ValueError("Every question must have a question ID, source ID, family and role")
+    if fields[3] not in ("numeric", "witnessed_none"):
+        raise ValueError("The question role must be numeric or witnessed_none")
+    return fields
+
+
+def load_samples(samples_path, panel_path):
+    panel = {}
+    if panel_path is not None:
+        for row in records(panel_path):
+            question_id, *metadata = identity(row)
+            if question_id in panel:
+                raise ValueError("Duplicate question in the frozen panel")
+            panel[question_id] = metadata
+
+    fingerprints = set()
+    groups = defaultdict(dict)
+    for row in records(samples_path):
+        question_id, *metadata = identity(row)
+        if panel_path is not None and question_id not in panel:
+            raise ValueError("A sample identifies a question outside the frozen panel")
+        if panel.setdefault(question_id, metadata) != metadata:
+            raise ValueError("Question source, family or role changed within the sample records")
+        temperature, draw = row.get("temperature"), row.get("draw_index")
+        if temperature not in TEMPERATURES or type(draw) is not int or not 0 <= draw < max(GROUP_SIZES):
+            raise ValueError("Invalid temperature or draw index")
+        parent = row.get("checkpoint_sha256")
+        if not isinstance(parent, str) or re.fullmatch("[0-9a-fA-F]{64}", parent) is None:
+            raise ValueError("Each draw must record the fixed parent checkpoint SHA-256")
+        fingerprints.add(parent.lower())
+        if any(type(row.get(field)) is not bool for field in BOOL_FIELDS):
+            raise ValueError("A draw is missing a Boolean frozen score field")
+        if any(type(row.get(field)) is not int or row[field] not in (-1, 0, 1) for field in SIGN_FIELDS):
+            raise ValueError("A draw is missing a valid frozen semantic sign")
+        label, tokens, length = row.get("v4_label"), row.get("token_ids"), row.get("v4_generated_tokens")
+        if not isinstance(label, str) or row["v4_known"] != (label != "unknown"):
+            raise ValueError("A draw has an invalid frozen reward label")
+        if not row["v4_known"] and any(row[field] for field in SIGN_FIELDS):
+            raise ValueError("An UNKNOWN draw cannot provide a verified semantic sign")
+        if not isinstance(tokens, list) or type(length) is not int or len(tokens) != length:
+            raise ValueError("Generated token IDs must match the observed rollout length")
+        if any(type(token) is not int or token < 0 for token in tokens):
+            raise ValueError("Generated token IDs must be nonnegative integers")
+        group = groups[temperature, question_id]
+        if draw in group:
+            raise ValueError("Duplicate draw for one question and temperature")
+        group[draw] = row
+    if len(fingerprints) != 1:
+        raise ValueError("All sample rows must identify one fixed parent checkpoint")
+    return panel, groups, fingerprints.pop()
+
+
+def without_category(n, category_count, k):
+    return math.comb(n - category_count, k) / math.comb(n, k)
+
+
+def group_statistics(rows, k, role):
+    n = len(rows)
+    online = Counter(row["v4_semantic_sign"] for row in rows)
+    strict = Counter(row["v4_strict_semantic_sign"] for row in rows)
+    course_hits = sum(row["v4_course_correct"] for row in rows)
+    lengths = sum(row["v4_generated_tokens"] for row in rows)
+    multiplicities = Counter(tuple(row["token_ids"]) for row in rows)
+
+    counts = {
+        "reliable_positives": online[1],
+        "strict_reliable_positives": strict[1],
+        "unknown": sum(not row["v4_known"] for row in rows),
+        "truncated": sum(row["v4_output_truncated"] for row in rows),
+        "course_extraction_failure": sum(not row["v4_course_extracted"] for row in rows),
+        "expected_generated_tokens": lengths,
+    }
+    if role == "numeric":
+        counts["course_false_refusals"] = sum(row["v4_course_none"] for row in rows)
+        counts["reward_false_refusals"] = sum(row["v4_label"] == "false_refusal" for row in rows)
+    estimates = Counter({metric: count * k / n for metric, count in counts.items()})
+    estimates["duplicates"] = max(
+        0.0, k - math.fsum(1 - without_category(n, count, k) for count in multiplicities.values())
+    )
+    for criterion, signs in (("online", online), ("strict", strict)):
+        p_no_pos = without_category(n, signs[1], k)
+        p_no_neg = without_category(n, signs[-1], k)
+        p_neither = without_category(n, signs[1] + signs[-1], k)
+        mixed = 1 - p_no_pos - p_no_neg + p_neither
+        estimates[f"{criterion}_mixed"] = min(1.0, max(0.0, mixed)) if signs[1] and signs[-1] else 0.0
+        estimates[f"{criterion}_pass"] = 1 - p_no_pos
+    estimates["course_pass"] = 1 - without_category(n, course_hits, k)
+    return estimates
+
+
+def summarize(questions, panel, groups, temperature, k):
+    counts = Counter()
+    sources = set()
+    mixed_sources = set()
+    mixed_families = set()
+    numeric_questions = 0
+    for question in questions:
+        source, family, role = panel[question]
+        sources.add(source)
+        numeric_questions += role == "numeric"
+        estimate = group_statistics(groups[temperature, question].values(), k, role)
+        counts.update(estimate)
+        if estimate["online_mixed"] > 0:
+            mixed_sources.add(source)
+            mixed_families.add(family)
+
+    def rate(total, denominator):
+        return total / denominator if denominator else None
+
+    n = len(questions)
+    sampled_slots = k * n
+    tokens = counts["expected_generated_tokens"]
+    return {
+        "prompts": n,
+        "numeric_prompts": numeric_questions,
+        "unique_sources": len(sources),
+        "sources_with_possible_online_mixed_group": len(mixed_sources),
+        "families_with_possible_online_mixed_group": len(mixed_families),
+        "estimated_generated_tokens": tokens,
+        "estimated_online_mixed_groups": counts["online_mixed"],
+        "estimated_online_mixed_fraction": rate(counts["online_mixed"], n),
+        "estimated_online_mixed_groups_per_10000_tokens": rate(counts["online_mixed"] * 10000, tokens),
+        "estimated_strict_mixed_groups": counts["strict_mixed"],
+        "estimated_strict_mixed_fraction": rate(counts["strict_mixed"], n),
+        "estimated_strict_mixed_groups_per_10000_tokens": rate(counts["strict_mixed"] * 10000, tokens),
+        "estimated_course_pass_at_k": rate(counts["course_pass"], n),
+        "estimated_online_pass_at_k": rate(counts["online_pass"], n),
+        "estimated_strict_pass_at_k": rate(counts["strict_pass"], n),
+        "estimated_reliable_positive_rate": rate(counts["reliable_positives"], sampled_slots),
+        "estimated_strict_reliable_positive_rate": rate(counts["strict_reliable_positives"], sampled_slots),
+        "estimated_unknown_rate": rate(counts["unknown"], sampled_slots),
+        "estimated_truncation_rate": rate(counts["truncated"], sampled_slots),
+        "estimated_course_extraction_failure_rate": rate(counts["course_extraction_failure"], sampled_slots),
+        "estimated_exact_duplicate_rate": rate(counts["duplicates"], sampled_slots),
+        "estimated_course_false_refusal_rate": rate(counts["course_false_refusals"], k * numeric_questions),
+        "estimated_reward_false_refusal_rate": rate(counts["reward_false_refusals"], k * numeric_questions),
+    }
+
+
+def build_report(panel, groups, parent):
+    available = {
+        temp: {k: {q for q in panel if len(groups.get((temp, q), ())) >= k} for k in GROUP_SIZES}
+        for temp in TEMPERATURES
+    }
+    matched = {k: set.intersection(*(available[temp][k] for temp in TEMPERATURES)) for k in GROUP_SIZES}
+    role_groups = defaultdict(set)
+    family_groups = defaultdict(set)
+    for question, (_, family, role) in panel.items():
+        role_groups[role].add(question)
+        family_groups[family].add(question)
+
+    results = {}
+    for temp in TEMPERATURES:
+        observed = [draws for (temperature, _), draws in groups.items() if temperature == temp]
+        reduced = {}
+        for k in GROUP_SIZES:
+            matched_questions = matched[k]
+            eligible = available[temp][k]
+            reduced[str(k)] = {
+                "temperature_eligible_prompts": len(eligible),
+                "temperature_missing_prompts": len(panel) - len(eligible),
+                "all_temperatures_matched_prompts": len(matched_questions),
+                "all_temperatures_missing_prompts": len(panel) - len(matched_questions),
+                "matched_overall": summarize(sorted(matched_questions), panel, groups, temp, k),
+                "matched_by_role": {
+                    label: summarize(sorted(questions & matched_questions), panel, groups, temp, k)
+                    for label, questions in sorted(role_groups.items())
+                },
+                "matched_by_family": {
+                    label: summarize(sorted(questions & matched_questions), panel, groups, temp, k)
+                    for label, questions in sorted(family_groups.items())
+                },
+            }
+            if eligible != matched_questions:
+                reduced[str(k)]["available_at_this_temperature"] = summarize(
+                    sorted(eligible), panel, groups, temp, k
+                )
+        results[str(temp)] = {
+            "actual_completion_count": sum(len(draws) for draws in observed),
+            "actual_generated_tokens": sum(
+                draw["v4_generated_tokens"] for draws in observed for draw in draws.values()
+            ),
+            "observed_draws_per_prompt": dict(sorted(Counter(
+                len(groups.get((temp, question), ())) for question in panel
+            ).items())),
+            "group_sizes": reduced,
+        }
+    return {
+        "schema_version": 1,
+        "checkpoint_sha256": parent,
+        "panel_prompts": len(panel),
+        "panel_role_counts": {role: len(questions) for role, questions in sorted(role_groups.items())},
+        "panel_has_complete_16_draws_for_all_temperatures": len(matched[16]) == len(panel),
+        "total_observed_generated_tokens": sum(report["actual_generated_tokens"] for report in results.values()),
+        "temperatures": results,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--samples", required=True, type=Path, help="private scored draws JSONL")
+    parser.add_argument("--panel", type=Path, help="optional frozen prompt identities JSONL")
+    parser.add_argument("--output", required=True, type=Path, help="aggregate diagnostic JSON output")
+    args = parser.parse_args()
+    if args.output.resolve() in {path.resolve() for path in (args.samples, args.panel) if path is not None}:
+        parser.error("Output must differ from the samples and panel inputs")
+    try:
+        report = build_report(*load_samples(args.samples, args.panel))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
+if __name__ == "__main__":
+    main()
