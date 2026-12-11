@@ -11,6 +11,7 @@ import sys
 
 
 TEMPERATURES = (0.5, 0.7, 0.9, 1.1)
+EXPANSION_TEMPERATURES = (0.7, 0.9, 1.1)
 QUOTAS = {"under": 16, "answerable": 32}
 ROLES = {"under": "witnessed_none", "answerable": "numeric"}
 TRAVEL_SUPPLEMENT_SIZE = 4
@@ -160,15 +161,16 @@ def sample(args):
         raise ValueError("The scorer or reward adapter differs from the online campaign")
     if any(digest(path / "chat_template.jinja") != TEMPLATE_SHA for path in (args.model, args.tokenizer)):
         raise ValueError("The course template differs from the online campaign")
-    if (contract["temperatures"], contract["draws"], contract["top_p"], contract["top_k"], contract["seed"]) != (
-            list(TEMPERATURES), DRAWS, 1.0, -1, SEED):
+    temperatures = tuple(contract["temperatures"])
+    if (temperatures not in (TEMPERATURES, EXPANSION_TEMPERATURES)
+            or (contract["draws"], contract["top_p"], contract["top_k"], contract["seed"]) != (DRAWS, 1.0, -1, SEED)):
         raise ValueError("The frozen H2 sampling configuration differs")
 
     panel = rows(panel_path)
-    worst_case_per_question = MAX_RESPONSE * DRAWS * len(TEMPERATURES)
+    worst_case_per_question = MAX_RESPONSE * DRAWS * len(temperatures)
     token_budget = len(panel) * worst_case_per_question if args.token_budget is None else args.token_budget
     if token_budget < worst_case_per_question:
-        raise ValueError("The requested budget cannot cover all four temperatures even for one question")
+        raise ValueError("The requested budget cannot cover all temperatures even for one question")
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
     template = (args.tokenizer / "chat_template.jinja").read_text("utf-8-sig")
     prompts = []
@@ -195,7 +197,7 @@ def sample(args):
             if not size:
                 break
             start, end = completed_questions, completed_questions + size
-            for temperature in TEMPERATURES:
+            for temperature in temperatures:
                 params = vllm.SamplingParams(n=DRAWS, temperature=temperature, top_p=contract["top_p"],
                                              top_k=contract["top_k"], max_tokens=MAX_RESPONSE, seed=SEED,
                                              stop_token_ids=sorted(STOP_IDS))

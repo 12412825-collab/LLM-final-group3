@@ -4,7 +4,8 @@ Samples are JSONL with temperature, zero-based draw_index (0–15), question_id,
 source_id, family, role (numeric | witnessed_none), token_ids (generated IDs only),
 and checkpoint_sha256 (a fixed parent fingerprint). Flatten campaign_reward.assess
 fields into each row. A panel JSONL can also declare those four identity fields
-for questions with no logged draws. Source and question identities stay private.
+for questions with no logged draws. The optional private-source JSONL has one
+row per frozen question and temperature, with K16 outcomes when complete.
 """
 
 import argparse
@@ -12,12 +13,14 @@ from collections import Counter, defaultdict
 from hashlib import file_digest
 import json
 import math
+import os
 from pathlib import Path
 import re
 
 
 TEMPERATURES = (0.5, 0.7, 0.9, 1.1)
 GROUP_SIZES = (4, 8, 10, 16)
+DRAW_COUNT = 16
 IDENTITY_FIELDS = ("question_id", "source_id", "family", "role")
 BOOL_FIELDS = ("v4_known", "v4_output_truncated", "v4_course_correct", "v4_course_none", "v4_course_extracted")
 SIGN_FIELDS = ("v4_semantic_sign", "v4_strict_semantic_sign")
@@ -50,7 +53,7 @@ def identity(row):
     return (*fields, "sft_seen_source_new_prompt" if seen_source else "sft_unseen_source")
 
 
-def load_samples(samples_path, panel_path):
+def load_samples(samples_path, panel_path, temperatures=TEMPERATURES):
     panel = {}
     if panel_path is not None:
         for row in records(panel_path):
@@ -68,7 +71,7 @@ def load_samples(samples_path, panel_path):
         if panel.setdefault(question_id, metadata) != metadata:
             raise ValueError("Question source, family or role changed within the sample records")
         temperature, draw = row.get("temperature"), row.get("draw_index")
-        if temperature not in TEMPERATURES or type(draw) is not int or not 0 <= draw < max(GROUP_SIZES):
+        if temperature not in temperatures or type(draw) is not int or not 0 <= draw < DRAW_COUNT:
             raise ValueError("Invalid temperature or draw index")
         parent = row.get("checkpoint_sha256")
         if not isinstance(parent, str) or re.fullmatch("[0-9a-fA-F]{64}", parent) is None:
@@ -209,12 +212,46 @@ def summarize(questions, panel, groups, temperature, k):
     }
 
 
-def build_report(panel, groups, parent, parent_exposure=None):
+def matched_complete_questions(panel, groups, temperatures):
+    return {question for question in panel
+            if all(len(groups.get((temp, question), ())) == DRAW_COUNT for temp in temperatures)}
+
+
+def private_source_rows(panel, groups, temperatures, parent_exposure):
+    matched = matched_complete_questions(panel, groups, temperatures)
+    for question, (source, family, role, sft_exposure) in panel.items():
+        for temperature in temperatures:
+            draws = groups.get((temperature, question), {}).values()
+            complete = len(draws) == DRAW_COUNT
+            result = dict(
+                question_id=question, source_id=source, family=family, role=role,
+                sft_exposure=sft_exposure, parent_rl_exposure=parent_exposure[question] if parent_exposure else None,
+                temperature=temperature, observed_draws=len(draws), complete_k16=complete,
+                all_temperatures_matched_k16=question in matched,
+                observed_generated_tokens=sum(draw["v4_generated_tokens"] for draw in draws),
+            )
+            if complete:
+                online = Counter(draw["v4_semantic_sign"] for draw in draws)
+                strict = Counter(draw["v4_strict_semantic_sign"] for draw in draws)
+                strict_outputs = {tuple(draw["token_ids"]) for draw in draws if draw["v4_strict_semantic_sign"] == 1}
+                result["k16"] = dict(
+                    online_positives=online[1], strict_positives=strict[1], strict_repeat=strict[1] >= 2,
+                    distinct_strict_positive_outputs=len(strict_outputs),
+                    online_mixed=online[1] > 0 and online[-1] > 0,
+                    strict_mixed=strict[1] > 0 and strict[-1] > 0,
+                )
+            else:
+                result["k16"] = None
+            yield result
+
+
+def build_report(panel, groups, parent, parent_exposure=None, *, temperatures=TEMPERATURES, group_sizes=GROUP_SIZES):
     available = {
-        temp: {k: {q for q in panel if len(groups.get((temp, q), ())) >= k} for k in GROUP_SIZES}
-        for temp in TEMPERATURES
+        temp: {k: {q for q in panel if len(groups.get((temp, q), ())) >= k} for k in group_sizes}
+        for temp in temperatures
     }
-    matched = {k: set.intersection(*(available[temp][k] for temp in TEMPERATURES)) for k in GROUP_SIZES}
+    matched = {k: set.intersection(*(available[temp][k] for temp in temperatures)) for k in group_sizes}
+    complete = matched_complete_questions(panel, groups, temperatures)
     role_groups = defaultdict(set)
     family_groups = defaultdict(set)
     role_family_groups = defaultdict(set)
@@ -229,10 +266,10 @@ def build_report(panel, groups, parent, parent_exposure=None):
             parent_groups[f"{role}/{exposure}/{parent_exposure[question]}"].add(question)
 
     results = {}
-    for temp in TEMPERATURES:
+    for temp in temperatures:
         observed = [draws for (temperature, _), draws in groups.items() if temperature == temp]
         reduced = {}
-        for k in GROUP_SIZES:
+        for k in group_sizes:
             matched_questions = matched[k]
             eligible = available[temp][k]
             reduced[str(k)] = {
@@ -250,11 +287,11 @@ def build_report(panel, groups, parent, parent_exposure=None):
                     for label, questions in sorted(family_groups.items())
                 },
                 "matched_by_role_and_family": {
-                    label: summarize(sorted(questions & matched[16]), panel, groups, temp, k)
+                    label: summarize(sorted(questions & complete), panel, groups, temp, k)
                     for label, questions in sorted(role_family_groups.items())
                 },
                 "matched_by_role_and_sft_exposure": {
-                    label: summarize(sorted(questions & matched[16]), panel, groups, temp, k)
+                    label: summarize(sorted(questions & complete), panel, groups, temp, k)
                     for label, questions in sorted(exposure_groups.items())
                 },
             }
@@ -264,7 +301,7 @@ def build_report(panel, groups, parent, parent_exposure=None):
                 )
             if parent_exposure is not None:
                 reduced[str(k)]["matched_by_role_sft_and_parent_rl"] = {
-                    label: summarize(sorted(questions & matched[16]), panel, groups, temp, k)
+                    label: summarize(sorted(questions & complete), panel, groups, temp, k)
                     for label, questions in sorted(parent_groups.items())
                 }
         results[str(temp)] = {
@@ -283,7 +320,7 @@ def build_report(panel, groups, parent, parent_exposure=None):
         "panel_prompts": len(panel),
         "panel_role_counts": {role: len(questions) for role, questions in sorted(role_groups.items())},
         "panel_role_and_sft_exposure_counts": {label: len(questions) for label, questions in sorted(exposure_groups.items())},
-        "panel_has_complete_16_draws_for_all_temperatures": len(matched[16]) == len(panel),
+        "panel_has_complete_16_draws_for_all_temperatures": len(complete) == len(panel),
         "total_observed_generated_tokens": sum(report["actual_generated_tokens"] for report in results.values()),
         "temperatures": results,
     }
@@ -299,21 +336,34 @@ def main():
     parser.add_argument("--samples", required=True, type=Path, help="private scored draws JSONL")
     parser.add_argument("--panel", type=Path, help="optional frozen prompt identities JSONL")
     parser.add_argument("--parent-exposure", type=Path, help="optional private step-16 RL exposure sidecar")
+    parser.add_argument("--temperatures", type=float, nargs="+", choices=TEMPERATURES, default=TEMPERATURES)
+    parser.add_argument("--group-sizes", type=int, nargs="+", choices=GROUP_SIZES, default=GROUP_SIZES)
+    parser.add_argument("--private-source-output", type=Path, help="private JSONL by frozen question and temperature")
     parser.add_argument("--output", required=True, type=Path, help="aggregate diagnostic JSON output")
     args = parser.parse_args()
-    if args.parent_exposure is not None and args.panel is None:
-        parser.error("Parent RL exposure requires the corresponding frozen panel")
-    if args.output.resolve() in {path.resolve() for path in (args.samples, args.panel, args.parent_exposure) if path is not None}:
-        parser.error("Output must differ from the samples and panel inputs")
+    if (args.parent_exposure or args.private_source_output) and args.panel is None:
+        parser.error("Parent RL exposure and private source outputs require the corresponding frozen panel")
+    if len(set(args.temperatures)) != len(args.temperatures) or len(set(args.group_sizes)) != len(args.group_sizes):
+        parser.error("Temperatures and group sizes cannot contain duplicates")
+    inputs = {path.resolve() for path in (args.samples, args.panel, args.parent_exposure) if path is not None}
+    outputs = [path.resolve() for path in (args.output, args.private_source_output) if path is not None]
+    if len(set(outputs)) != len(outputs) or inputs.intersection(outputs):
+        parser.error("Outputs must differ from each other and from the inputs")
+    if any(path.exists() for path in outputs):
+        parser.error("Output files must be new")
     try:
-        panel, groups, parent = load_samples(args.samples, args.panel)
+        panel, groups, parent = load_samples(args.samples, args.panel, args.temperatures)
         exposure = load_parent_exposure(args.parent_exposure, args.panel, panel, parent) if args.parent_exposure else None
-        report = build_report(panel, groups, parent, exposure)
+        report = build_report(panel, groups, parent, exposure, temperatures=args.temperatures, group_sizes=args.group_sizes)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
         stream.write("\n")
+    if args.private_source_output:
+        with open(args.private_source_output, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+            for record in private_source_rows(panel, groups, args.temperatures, exposure):
+                stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

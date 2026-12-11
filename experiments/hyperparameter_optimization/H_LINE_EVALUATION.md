@@ -53,3 +53,9 @@ Low 与 Control 的同剂量配对使用两臂全局第 32 步缓存，把 Contr
 2. 把 A 线训练 reward 的依赖路径导入 `PYTHONPATH`，沿用 GPU 锁和成本包装器，使用 `python3 -Bu "$COST_WRAPPER" "$JOB" bash h1_development.sh locked "$VENV_PYTHON" -Bu h2_sample.py sample --panel "$PANEL" --model "$BF16_EXPORT" --tokenizer "$BASE" --scorer "$SCORER" --output "$RAW" --token-budget "$REMAINING"`。包装器会改变工作目录，将命令中的脚本与文件改用绝对路径。采样按小批先做完同一题组的四个温度，达到剩余预算时保留已有的匹配题组。
 3. 在 CPU 用 `h2_reduce_samples.py --samples RAW/samples.private.jsonl --panel PANEL/panel.private.jsonl --output AGGREGATE` 计算各 K 值的期望、分层指标和匹配覆盖率。
 4. 用 `create_h2_parent_exposure.py` 将已审计的父节点训练暴露绑定到两个面板，保留私有来源侧表。向 reducer 提供 `--parent-exposure` 可追加完整父来源分层。用 `report_h2.py --main MAIN_AGG --travel TRAVEL_AGG` 先比较固定 K10 的温度。审阅覆盖与误拒后，用 `--chosen-temperature` 加入同温度下 K4、8、10、16 的复算。
+
+## H2 三温扩展
+
+受独立授权的扩展沿用第 16 步 BF16 父、课程模板与冻结奖励。`freeze_h2_expansion.py` 从同一认证训练池选 20 道 SFT 未见来源的欠定题，其中 8 道 `travel`，其余 12 道覆盖混合比例、折扣、速率、数量及其他关系。原 4 道旅题及其档案单独保留。扩展另含 4 道 SFT 已见欠定与 6 道同档案同关系可解对照。用共同父前 16 批的冻结题序单列父 GRPO 已见题、同档案新题与档案完全未见题。匹配可解对照的误拒结果适用于该小组。
+
+在同一新封存队列只用 T=0.7、0.9、1.1 各生成 K16。向 `h2_reduce_samples.py` 传入 `--temperatures 0.7 0.9 1.1 --group-sizes 8 10 16`，沿用相同无放回估计。`--private-source-output` 保存各题各温度严格正例、重复命中、真实语义混合组与 token，逐来源数据留在私有实验根。先固定 K10 判断温度信号，再读取各温度的 K8、10、16。后续 GRPO 或 Format SFT 由 A 统一裁决。
