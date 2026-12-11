@@ -9,6 +9,7 @@ for questions with no logged draws. Source and question identities stay private.
 
 import argparse
 from collections import Counter, defaultdict
+from hashlib import file_digest
 import json
 import math
 from pathlib import Path
@@ -20,6 +21,7 @@ GROUP_SIZES = (4, 8, 10, 16)
 IDENTITY_FIELDS = ("question_id", "source_id", "family", "role")
 BOOL_FIELDS = ("v4_known", "v4_output_truncated", "v4_course_correct", "v4_course_none", "v4_course_extracted")
 SIGN_FIELDS = ("v4_semantic_sign", "v4_strict_semantic_sign")
+PARENT_RL_EXPOSURES = {"parent_rl_seen_prompt", "parent_rl_seen_archive_new_prompt", "parent_rl_unseen_archive"}
 
 
 def records(path):
@@ -92,6 +94,20 @@ def load_samples(samples_path, panel_path):
     if len(fingerprints) != 1:
         raise ValueError("All sample rows must identify one fixed parent checkpoint")
     return panel, groups, fingerprints.pop()
+
+
+def load_parent_exposure(sidecar_path, panel_path, panel, parent):
+    sidecar = json.loads(sidecar_path.read_bytes())
+    with panel_path.open("rb") as stream:
+        panel_sha = file_digest(stream, "sha256").hexdigest()
+    if (sidecar.get("schema_version") != 1 or sidecar.get("parent_outer") != 16
+            or sidecar.get("panel_sha256") != panel_sha or sidecar.get("checkpoint_sha256") != parent):
+        raise ValueError("Parent RL exposure must bind the same frozen panel and step-16 checkpoint")
+    exposure = sidecar.get("questions")
+    if not isinstance(exposure, dict) or exposure.keys() != panel.keys() or any(
+            not isinstance(label, str) or label not in PARENT_RL_EXPOSURES for label in exposure.values()):
+        raise ValueError("Parent RL exposure must supply one valid label per frozen question")
+    return exposure
 
 
 def without_category(n, category_count, k):
@@ -193,7 +209,7 @@ def summarize(questions, panel, groups, temperature, k):
     }
 
 
-def build_report(panel, groups, parent):
+def build_report(panel, groups, parent, parent_exposure=None):
     available = {
         temp: {k: {q for q in panel if len(groups.get((temp, q), ())) >= k} for k in GROUP_SIZES}
         for temp in TEMPERATURES
@@ -202,10 +218,13 @@ def build_report(panel, groups, parent):
     role_groups = defaultdict(set)
     family_groups = defaultdict(set)
     exposure_groups = defaultdict(set)
+    parent_groups = defaultdict(set)
     for question, (_, family, role, exposure) in panel.items():
         role_groups[role].add(question)
         family_groups[family].add(question)
         exposure_groups[f"{role}/{exposure}"].add(question)
+        if parent_exposure is not None:
+            parent_groups[f"{role}/{exposure}/{parent_exposure[question]}"].add(question)
 
     results = {}
     for temp in TEMPERATURES:
@@ -237,6 +256,11 @@ def build_report(panel, groups, parent):
                 reduced[str(k)]["available_at_this_temperature"] = summarize(
                     sorted(eligible), panel, groups, temp, k
                 )
+            if parent_exposure is not None:
+                reduced[str(k)]["matched_by_role_sft_and_parent_rl"] = {
+                    label: summarize(sorted(questions & matched[16]), panel, groups, temp, k)
+                    for label, questions in sorted(parent_groups.items())
+                }
         results[str(temp)] = {
             "actual_completion_count": sum(len(draws) for draws in observed),
             "actual_generated_tokens": sum(
@@ -247,7 +271,7 @@ def build_report(panel, groups, parent):
             ).items())),
             "group_sizes": reduced,
         }
-    return {
+    report = {
         "schema_version": 1,
         "checkpoint_sha256": parent,
         "panel_prompts": len(panel),
@@ -257,18 +281,28 @@ def build_report(panel, groups, parent):
         "total_observed_generated_tokens": sum(report["actual_generated_tokens"] for report in results.values()),
         "temperatures": results,
     }
+    if parent_exposure is not None:
+        report["panel_role_sft_and_parent_rl_counts"] = {
+            label: len(questions) for label, questions in sorted(parent_groups.items())
+        }
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", required=True, type=Path, help="private scored draws JSONL")
     parser.add_argument("--panel", type=Path, help="optional frozen prompt identities JSONL")
+    parser.add_argument("--parent-exposure", type=Path, help="optional private step-16 RL exposure sidecar")
     parser.add_argument("--output", required=True, type=Path, help="aggregate diagnostic JSON output")
     args = parser.parse_args()
-    if args.output.resolve() in {path.resolve() for path in (args.samples, args.panel) if path is not None}:
+    if args.parent_exposure is not None and args.panel is None:
+        parser.error("Parent RL exposure requires the corresponding frozen panel")
+    if args.output.resolve() in {path.resolve() for path in (args.samples, args.panel, args.parent_exposure) if path is not None}:
         parser.error("Output must differ from the samples and panel inputs")
     try:
-        report = build_report(*load_samples(args.samples, args.panel))
+        panel, groups, parent = load_samples(args.samples, args.panel)
+        exposure = load_parent_exposure(args.parent_exposure, args.panel, panel, parent) if args.parent_exposure else None
+        report = build_report(panel, groups, parent, exposure)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     with args.output.open("x", encoding="utf-8") as stream:
