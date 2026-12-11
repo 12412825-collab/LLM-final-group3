@@ -13,6 +13,7 @@ import sys
 TEMPERATURES = (0.5, 0.7, 0.9, 1.1)
 QUOTAS = {"under": 16, "answerable": 32}
 ROLES = {"under": "witnessed_none", "answerable": "numeric"}
+TRAVEL_SUPPLEMENT_SIZE = 4
 DRAWS = 16
 SEED = 42
 SCORER_SHA = "8e99492c0f979d94db452a12520b0490dd60de19f2efc9d6e31eec33d7ad4991"
@@ -51,6 +52,14 @@ def order_strata(queues):
                 yield queues[key].popleft()
 
 
+def panel_row(row, difficulty):
+    return dict(question_id=row["id"], source_id=row["source_id"], archive_id=row["archive_id"],
+                role=ROLES[row["role"]], family=row["family"], difficulty=difficulty.get(row["id"], "unmeasured"),
+                problem=row["problem"], ground_truth=row["ground_truth"], proof_sha256=row["proof_sha256"],
+                answer_encoding=row.get("answer_encoding", "scalar"), prompt_tokens=row["prompt_tokens"],
+                seen_sft=row["seen_sft"], seen_sft_source=row["seen_sft_source"])
+
+
 def select_panel(approved, difficulty):
     selected = []
     sources = set()
@@ -66,18 +75,31 @@ def select_panel(approved, difficulty):
             if archive in sources:
                 continue
             sources.add(archive)
-            selected.append(dict(question_id=row["id"], source_id=row["source_id"], archive_id=archive,
-                                 role=ROLES[role], family=row["family"], difficulty=difficulty.get(row["id"], "unmeasured"),
-                                 problem=row["problem"], ground_truth=row["ground_truth"],
-                                 proof_sha256=row["proof_sha256"], answer_encoding=row.get("answer_encoding", "scalar"),
-                                 prompt_tokens=row["prompt_tokens"], seen_sft=row["seen_sft"],
-                                 seen_sft_source=row["seen_sft_source"]))
+            selected.append(panel_row(row, difficulty))
             count += 1
             if count == quota:
                 break
         if count != quota:
             raise ValueError(f"Insufficient independent training archives for role {role}")
     return sorted(selected, key=lambda row: seeded(row["question_id"]))
+
+
+def select_travel_supplement(approved, difficulty, main_panel):
+    archives = {row["archive_id"] for row in main_panel}
+    bins = defaultdict(deque)
+    for row in sorted(approved, key=lambda item: seeded(item["id"])):
+        if row["family"] == "travel" and row["role"] == "under" and not row["seen_sft_source"]:
+            bins[difficulty.get(row["id"], "unmeasured")].append(row)
+    selected = []
+    for row in order_strata(bins):
+        archive = row["archive_id"]
+        if archive in archives:
+            continue
+        archives.add(archive)
+        selected.append(panel_row(row, difficulty))
+        if len(selected) == TRAVEL_SUPPLEMENT_SIZE:
+            return selected
+    raise ValueError("Insufficient disjoint certified travel sources for the supplement")
 
 
 def freeze(args):
@@ -105,13 +127,15 @@ def freeze(args):
         raise ValueError("Difficulty bins must use certified training IDs and observed K10 hit bins")
     if not re.fullmatch(r"[0-9a-f]{64}", args.checkpoint_sha):
         raise ValueError("The exported BF16 parent needs a SHA-256 identity")
-    panel = select_panel(approved, difficulty)
+    main_panel = select_panel(approved, difficulty)
+    panel = select_travel_supplement(approved, difficulty, main_panel) if args.travel_supplement else main_panel
     args.output.mkdir(mode=0o700)
     panel_path = args.output / "panel.private.jsonl"
     with panel_path.open("x", encoding="utf-8", newline="\n") as stream:
         for row in panel:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
     write_json(args.output / "contract.json", dict(
+        panel_scope="unseen_sft_travel_supplement" if args.travel_supplement else "main_training_diagnostic",
         panel_sha256=digest(panel_path), release_sha256=args.release_sha, approved_sha256=approved_sha,
         checkpoint_sha256=args.checkpoint_sha, difficulty_sha256=digest(args.difficulty) if args.difficulty else None,
         questions=dict(Counter(row["role"] for row in panel)), difficulty=dict(Counter(row["difficulty"] for row in panel)),
@@ -212,6 +236,7 @@ if __name__ == "__main__":
     for name in ("release-sha", "checkpoint-sha"):
         freeze_parser.add_argument(f"--{name}", required=True)
     freeze_parser.add_argument("--difficulty", type=Path)
+    freeze_parser.add_argument("--travel-supplement", action="store_true")
     for name in ("panel", "model", "tokenizer", "scorer", "output"):
         sample_parser.add_argument(f"--{name}", type=Path, required=True)
     sample_parser.add_argument("--token-budget", type=int)

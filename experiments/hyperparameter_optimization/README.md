@@ -1,6 +1,6 @@
 # STA324 Group 3 H-line
 
-H-line tests learning rates from the same native step-16 Mao V4 GRPO checkpoint. See the [search plan](HYPERPARAMETER_SEARCH_PLAN.md), [history matrix](HISTORY_CONFIG_MATRIX.md), [evaluation protocol](H_LINE_EVALUATION.md) and [literature notes](LITERATURE_NOTES.md).
+H-line tests learning rates from the same native step-16 Mao V4 GRPO checkpoint. See the [measured H1 results](H1_RESULTS.md), [search plan](HYPERPARAMETER_SEARCH_PLAN.md), [history matrix](HISTORY_CONFIG_MATRIX.md), [evaluation protocol](H_LINE_EVALUATION.md) and [literature notes](LITERATURE_NOTES.md).
 
 ## Reproduce H1 in the course environment
 

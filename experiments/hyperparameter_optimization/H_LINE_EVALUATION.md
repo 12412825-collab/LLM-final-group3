@@ -45,6 +45,8 @@ Low 与 Control 的同剂量配对使用两臂全局第 32 步缓存，把 Contr
 
 正式对比使用四温度均完整的 K16 缓存，先固定 K10 比较温度，再固定获选温度比较 K。优先核对 SFT 未见来源的欠定强信号，包括至少两次严格命中、可靠正例率和每万 token 的语义正负组数，同时检查可解误拒和整体覆盖。分开保留 SFT 已见题面及同来源新题面的结果。
 
+48 题主面板的 16 道欠定包含 6 个 SFT 未见来源，精确 `travel` 标签在这 6 道中未覆盖。另用 `freeze --travel-supplement` 从同一冻结训练发布预声明 4 个独立的 `travel` 新来源，保持同一 BF16 父权重和四温 K16 协议。该补充面板与主面板档案来源不相交。报告时保持两个面板各自的分母，`equal_distance_roundtrip_speed` 单独统计。先用剩余预算保障主面板四温对照，并核查同时覆盖补充面板的采样成本。
+
 1. 在私有目录用 `h2_sample.py freeze --release RELEASE --release-sha RELEASE_SHA --checkpoint-sha BF16_SHA --output PANEL` 冻结 48 题。`--difficulty` 可绑定核实到逐题的 K10 命中箱。它接收训练题 ID 到 `0`、`1-3`、`4-7`、`8-9`、`10` 的映射。缺少可核验的难度记录时，冻结回执会保留 `unmeasured` 计数。
 2. 把 A 线训练 reward 的依赖路径导入 `PYTHONPATH`，沿用 GPU 锁和成本包装器，使用 `python3 -Bu "$COST_WRAPPER" "$JOB" bash h1_development.sh locked "$VENV_PYTHON" -Bu h2_sample.py sample --panel "$PANEL" --model "$BF16_EXPORT" --tokenizer "$BASE" --scorer "$SCORER" --output "$RAW" --token-budget "$REMAINING"`。包装器会改变工作目录，将命令中的脚本与文件改用绝对路径。采样按小批先做完同一题组的四个温度，达到剩余预算时保留已有的匹配题组。
 3. 在 CPU 用 `h2_reduce_samples.py --samples RAW/samples.private.jsonl --panel PANEL/panel.private.jsonl --output AGGREGATE` 计算各 K 值的期望、分层指标和匹配覆盖率。
