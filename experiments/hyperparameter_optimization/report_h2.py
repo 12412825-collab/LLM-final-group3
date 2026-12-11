@@ -17,6 +17,8 @@ UNSEEN_UNDER = "witnessed_none/sft_unseen_source"
 UNSEEN_FULL_PARENT = UNSEEN_UNDER + "/parent_rl_unseen_archive"
 PARENT_COUNTS = "panel_role_sft_and_parent_rl_counts"
 PARENT_CELL = "matched_by_role_sft_and_parent_rl"
+RATE_FAMILIES = {"average_speed", "equal_distance_roundtrip_speed", "route_average_unknown_split",
+                 "timed_legs_unknown_speed_scale"}
 
 
 def load(path, label, roles, unseen, require_travel=False):
@@ -115,14 +117,6 @@ def support_table(cohorts, comparisons, *, full_parent=False):
     ], rows)
 
 
-def balanced_cell(report, temperature, k, field, name):
-    result = cell(report, temperature, k)
-    full_count = cell(report, temperature, 16)["all_temperatures_matched_prompts"]
-    if result["all_temperatures_matched_prompts"] == full_count:
-        return result[field].get(name, {})
-    return {}
-
-
 def weighted_rate(parts, field, weight="prompts"):
     observed = [part for part in parts if part.get(field) is not None and part[weight] > 0]
     total = math.fsum(part[weight] for part in observed)
@@ -154,6 +148,28 @@ def numeric_guard(report, comparisons):
         "T", "K", "可解配对题数", "全组课程 / 严格 Pass@K", "可解课程 Pass@K", "可解严格 Pass@K", "课程 / 奖励误拒率",
         "UNKNOWN", "截断", "精确重复", "在线混合组每万 token",
     ], rows)
+
+
+def rate_families(report):
+    rows = []
+    for temperature in TEMPERATURES:
+        strata = cell(report, temperature, 10).get("matched_by_role_and_family", {})
+        for label, stats in sorted(strata.items()):
+            role, family = label.split("/", 1)
+            if family not in RATE_FAMILIES:
+                continue
+            rows.append([
+                family, "可解" if role == "numeric" else "欠定", temperature, stats["prompts"],
+                percent(stats["estimated_course_pass_at_k"]), percent(stats["estimated_strict_pass_at_k"]),
+                percent(stats["estimated_strict_reliable_positive_rate"]),
+                decimal(stats["estimated_strict_repeat_prompts"]),
+                decimal(stats["estimated_online_mixed_groups_per_10000_tokens"]),
+                percent(stats["estimated_course_false_refusal_rate"]), tokens(stats["estimated_generated_tokens"]),
+            ])
+    if not rows:
+        return None
+    return table(["关系", "任务", "T", "题数", "课程 Pass@10", "严格 Pass@10", "严格正例", "预计严格重复命中题",
+                  "混合组每万 token", "课程误拒率", "预计生成 token"], rows)
 
 
 def total_cost(cohorts):
@@ -203,18 +219,9 @@ def render(main, travel, chosen_temperature):
     if main:
         comparisons = list(dict.fromkeys([*temp_comparisons, *k_comparisons]))
         parts.append("## 主面板可解指标\n\n" + numeric_guard(main, comparisons))
-        if any("equal_distance_roundtrip_speed" in cell(main, temperature, 16)["matched_by_family"]
-               for temperature in TEMPERATURES):
-            rows = []
-            for temperature, k in comparisons:
-                stats = balanced_cell(main, temperature, k, "matched_by_family", "equal_distance_roundtrip_speed")
-                rows.append([
-                    temperature, k, stats.get("prompts", "—"),
-                    percent(stats.get("estimated_strict_pass_at_k")),
-                    percent(stats.get("estimated_strict_repeat_fraction")),
-                ])
-            parts.append("## 等程往返速度关系\n\n" +
-                         table(["T", "K", "配对题数", "严格 Pass@K", "严格重复命中比例"], rows))
+        adjacent = rate_families(main)
+        if adjacent:
+            parts.append("## 主面板相邻速率关系（固定 K10）\n\n" + adjacent)
     if not main or not travel:
         pending = "主面板" if main is None else "Travel 补充面板"
         parts.append(f"{pending}尚无汇总。")

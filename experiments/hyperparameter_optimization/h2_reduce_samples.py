@@ -217,11 +217,13 @@ def build_report(panel, groups, parent, parent_exposure=None):
     matched = {k: set.intersection(*(available[temp][k] for temp in TEMPERATURES)) for k in GROUP_SIZES}
     role_groups = defaultdict(set)
     family_groups = defaultdict(set)
+    role_family_groups = defaultdict(set)
     exposure_groups = defaultdict(set)
     parent_groups = defaultdict(set)
     for question, (_, family, role, exposure) in panel.items():
         role_groups[role].add(question)
         family_groups[family].add(question)
+        role_family_groups[f"{role}/{family}"].add(question)
         exposure_groups[f"{role}/{exposure}"].add(question)
         if parent_exposure is not None:
             parent_groups[f"{role}/{exposure}/{parent_exposure[question]}"].add(question)
@@ -246,6 +248,10 @@ def build_report(panel, groups, parent, parent_exposure=None):
                 "matched_by_family": {
                     label: summarize(sorted(questions & matched_questions), panel, groups, temp, k)
                     for label, questions in sorted(family_groups.items())
+                },
+                "matched_by_role_and_family": {
+                    label: summarize(sorted(questions & matched[16]), panel, groups, temp, k)
+                    for label, questions in sorted(role_family_groups.items())
                 },
                 "matched_by_role_and_sft_exposure": {
                     label: summarize(sorted(questions & matched[16]), panel, groups, temp, k)
